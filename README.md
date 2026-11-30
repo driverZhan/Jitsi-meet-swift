@@ -1006,7 +1006,13 @@ ObjC 门面 `JitsiSDK` 是 `@objcMembers` 的 NSObject：状态属性（`isConne
 聊天、改名、举手、踢人、版主静音、lobby/录制/E2EE，以及 `participants`/`localTracks`/
 `remoteTracks`（`[[String: Any]]`（按键值可读的快照））。所有异步方法最后一个参数是
 `void (^)(NSError *)`，在主队列回调；`JitsiSDKDelegate` 的 `jitsiDidChangeState:` 是必选，
-`jitsiDidReceiveEvent:payload:` 是可选的事件透传。
+`jitsiDidReceiveEvent:payload:` 是可选的事件透传。会议结束时可选回调
+`jitsiDidEndMeetingWithReason:message:`：每次入会只回调一次，重连成功不回调；`reason` 枚举
+`JitsiMeetingEndReasonLeftByUser`（主动 leave/disconnect，`message` 为空）、
+`JitsiMeetingEndReasonEndedByHost`（主持人结束会议）、`JitsiMeetingEndReasonKicked`（被主持人移除）、
+`JitsiMeetingEndReasonReplacedByAnotherSession`（同一 JWT 的新会话顶替）、
+`JitsiMeetingEndReasonConnectionLost`（自动重连耗尽或无法重连）；`message` 是服务器/主持人给出的
+具体原因说明。
 
 参会者定制走三处：`participants` 的每行带 `isAudioMuted`/`isVideoMuted`/`audioLevel`/`isSpeaking`，
 以及连接质量 `connectionQualityLevel`（LJM 的 0…100）与 `connectionQuality`（`good`/`fair`/`poor`，
@@ -1014,6 +1020,33 @@ ObjC 门面 `JitsiSDK` 是 `@objcMembers` 的 NSObject：状态属性（`isConne
 `unknown`）。质量档位变化还会走 `jitsiDidChangeConnectionQuality:displayName:level:summary:`
 （`participantID` 为 nil 表示本机，只在 good/fair/poor 档位变化时回调，避免每条 stats 都闪）；
 “持续 N 秒 poor 再提示”这类去抖由调用方决定。
+逐远端实时数据（UI 自绘）：`observeParticipantStats:callback:` 按 `participantID` 订阅，回调字典
+在 **LJM `remoteStats.stats` 原样字段**（`connectionQuality`、`packetLoss{upload,download}`、
+`bitrate{upload,download}`、`jvbRTT`、`maxEnabledResolution`、`serverRegion`）之上，合并了按 SSRC
+关联的 `audioSsrc`、`videoSsrc`、`resolution{width,height}`、`frameRate`、`audioCodec`、`videoCodec`
+（来自 WebRTC `getStats()` 的 `inbound-rtp` 与 `codec` 记录，约 2 秒一次）。simulcast 下分辨率是
+**当前接收层**而非对方采集上限；没有对应轨道/记录时这些键不出现。注册时立即给一次缓存值，之后
+每次上报都回调；`stopObservingParticipantStats:` 取消。参会者离开时回调一次 `stats == nil` 且
+`error.code == 2`，然后自动注销。
+
+本机对应 `observeLocalStats:` / `stopObservingLocalStats`，回调的是 `localStats` 的原始 payload，
+字段同上且多一个 `bridgeCount`。同一份缓存也可从 `participants` 行的 `stats` 字段、
+`state["participantStats"]` 与 `state["localStats"]` 取。
+
+```objc
+[sdk observeParticipantStats:participantID callback:^(NSDictionary *stats, NSError *error) {
+    if (error) { /* participantLeft，收起详情面板 */ return; }
+    self.lossLabel.text = [NSString stringWithFormat:@"%.1f%%",
+        [stats[@"packetLoss"][@"upload"] doubleValue]];
+}];
+[sdk observeLocalStats:^(NSDictionary *stats) {
+    self.rttLabel.text = [NSString stringWithFormat:@"%.0f ms", [stats[@"jvbRTT"] doubleValue]];
+}];
+```
+
+SwiftUI 侧对应 `MeetingSession.stats(for:)`（`AsyncStream<JSONValue>`）、`localStatsStream()`
+与 `@Published var participantStats` / `localStats`，布局代码可直接读原始字段。
+
 `audioLevels()` 返回 `NSDictionary<NSString *, NSNumber *>`（键是 MUC id，本端是 `"local"`）；
 可选回调 `jitsiDidUpdateAudioLevels:` 每 ~200 ms 给一次同样内容，适合直接刷新自绘的电平条。
 `stateSnapshot()` 里的 `localAudioLevel`/`localIsSpeaking` 可驱动自己的控制栏。

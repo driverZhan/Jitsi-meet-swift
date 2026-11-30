@@ -1618,11 +1618,20 @@ static UIImage *SymbolImage(NSString *name) {
     [self addRemoteTile:canvasView participantID:participantID];
     [self appendLog:[NSString stringWithFormat:@"canvas joined: %@",
                      displayName.length > 0 ? displayName : participantID]];
+    
+    [[JitsiSDK shared] observeParticipantStats:participantID callback:^(NSDictionary<NSString *,id> * _Nullable stats, NSError * _Nullable error) {
+        NSLog(@"[stats] remote %@", stats);
+    }];
+    
+    [[JitsiSDK shared] observeLocalStats:^(NSDictionary<NSString *,id> * _Nullable stats) {
+        NSLog(@"[stats] local %@", stats);
+    }];
 }
 
 - (void)jitsiDidLeaveRemoteParticipant:(NSString *)participantID {
     [self removeRemoteTile:participantID];
     [self appendLog:[NSString stringWithFormat:@"canvas left: %@", participantID]];
+    [[JitsiSDK shared] stopObservingParticipantStats:participantID];
 }
 
 - (void)jitsiDidStartRemoteScreenShare:(NSString *)participantID displayName:(NSString *)displayName {
@@ -1665,6 +1674,12 @@ static UIImage *SymbolImage(NSString *name) {
                                 summary:(NSString *)summary {
     NSLog(@"[LJMeet quality] p:%@ name:%@ level:%ld sumary:%@", participantID, displayName, level, summary);
 }
+
+- (void)jitsiDidEndMeetingWithReason:(enum JitsiMeetingEndReason)reason message:(NSString *)message {
+    NSLog(@"[LJMeet] jitsiDidEndMeetingWithReason  %@",message);
+}
+
+
 
 
 

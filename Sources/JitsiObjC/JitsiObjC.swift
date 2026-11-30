@@ -42,6 +42,21 @@ import UIKit
     }
 }
 
+/// Why a meeting reached a terminal state. Delivered once per join by
+/// `jitsiDidEndMeetingWithReason:message:`.
+@objc public enum JitsiMeetingEndReason: Int {
+    /// This endpoint called `leave` (or `disconnect`) itself.
+    case leftByUser = 0
+    /// A moderator ended the room for everyone (`conference.destroyed`).
+    case endedByHost = 1
+    /// A moderator removed this participant from the room.
+    case kicked = 2
+    /// Another session authenticated with the same JWT replaced this one.
+    case replacedByAnotherSession = 3
+    /// The automatic reconnect exhausted its attempts.
+    case connectionLost = 4
+}
+
 /// Where meeting audio plays, mirroring `AudioOutputRoute` without exposing the Swift enum.
 ///
 /// `receiver` and `speaker` are the built-in routes an app may request; `headphones`,
@@ -448,6 +463,15 @@ public final class JitsiSDK: NSObject {
     private var localCanvasHostCache: UIHostingController<LocalCanvasHost>?
     /// Per-participant quality figures from the lib's stats, `"local"` for this endpoint.
     private var participantQualityLevels: [String: Int] = [:]
+    /// Last raw `remoteStats.stats` payload, keyed by MUC id; also the seed for new observers.
+    private var latestParticipantStats: [String: JSONValue] = [:]
+    private var statsObservers: [String: ([String: Any]?, NSError?) -> Void] = [:]
+    /// Raw `localStats` payload for this endpoint and its single observer.
+    private var latestLocalStats: JSONValue?
+    private var localStatsObserver: (([String: Any]?) -> Void)?
+    /// Guards the terminal-state callback: conferenceFailed and conferenceLeft often arrive
+    /// for the same end, and a reconnect can produce more than one network event.
+    private var meetingEndReported = false
     /// Last delivered mute flags, so joins seed silently and only real changes are reported.
     private var knownParticipantMedia: [String: (audio: Bool, video: Bool)] = [:]
     /// Remotes with a desktop track as of the last sync, id → display name, so share starts and
@@ -467,6 +491,8 @@ public final class JitsiSDK: NSObject {
     private static let membersOnlyError = "conference.connectionError.membersOnly"
     private static let accessDeniedError = "conference.connectionError.accessDenied"
     private static let passwordRequiredError = "conference.passwordRequired"
+    /// `JitsiConferenceErrors.CONFERENCE_DESTROYED`: a moderator ended the room for everyone.
+    private static let conferenceDestroyedError = "conference.destroyed"
     private static let waitingForModeratorMessage = "Waiting for a moderator to let you in…"
     private static let waitingForHostMessage = "Waiting for the host to start the meeting…"
     private static let passwordRequiredMessage = "This room requires a password."
@@ -518,6 +544,10 @@ public final class JitsiSDK: NSObject {
         cancelLocalRecording()
         conference = nil
         participantAudioLevels = [:]
+        latestParticipantStats.removeAll()
+        statsObservers.removeAll()
+        latestLocalStats = nil
+        localStatsObserver = nil
         discardRemoteCanvases(notify: false)
         resetMeetingTiming()
         connectionOptions = nil
@@ -606,6 +636,7 @@ public final class JitsiSDK: NSObject {
 
     public func disconnect() {
         resetRejoinState()
+        reportMeetingEnd(.leftByUser)
         switchTask?.cancel()
         switchTask = nil
         isSwitchingRoom = false
@@ -780,6 +811,8 @@ public final class JitsiSDK: NSObject {
     public func retryConnection() {
         guard lastJoin != nil, connectionOptions != nil, !isJoined,
               !isWaitingInLobby, !requiresPassword, rejoinTask == nil else { return }
+        // A manual retry opens a new terminal window even if the last attempt reported one.
+        meetingEndReported = false
         rejoinAttempt = 0
         lastError = "Reconnecting…"
         publishState()
@@ -845,6 +878,8 @@ public final class JitsiSDK: NSObject {
         completion: @escaping (NSError?) -> Void
     ) {
         resetRejoinState()
+        // A fresh prejoin (and therefore a fresh joinRoom) starts a new join window.
+        meetingEndReported = false
         discardRemoteCanvases(notify: false)
         resetMeetingTiming()
         Task {
@@ -999,6 +1034,7 @@ public final class JitsiSDK: NSObject {
         levelTimer = nil
         loggedDeviceLevel = false
         resetRejoinState()
+        reportMeetingEnd(.leftByUser)
         cancelLocalRecording()
         switchTask?.cancel()
         switchTask = nil
@@ -2003,8 +2039,71 @@ public final class JitsiSDK: NSObject {
                 row["connectionQualityLevel"] = quality
                 row["connectionQuality"] = Self.qualityLabel(for: quality)
             }
+            if let stats = latestParticipantStats[participant.id] {
+                row["stats"] = stats.bridgedDictionary
+            }
             return row
         } ?? []
+    }
+
+    /// Subscribes to the raw `remoteStats.stats` payload for one remote, exactly as
+    /// lib-jitsi-meet broadcast it (`connectionQuality`, `packetLoss{upload,download}`,
+    /// `bitrate{upload,download}`, `jvbRTT`, `maxEnabledResolution`, `serverRegion`). The
+    /// callback fires on the main queue immediately with the cached payload (if any), then on
+    /// every new broadcast (roughly every 2 s). One callback per participant; registering again
+    /// replaces it, and `stopObservingParticipantStats:` releases it.
+    ///
+    /// On `participantLeft` the callback fires once with `stats == nil` and an error whose code
+    /// is 2, then is removed.
+    public func observeParticipantStats(
+        _ participantID: String,
+        callback: @escaping ([String: Any]?, NSError?) -> Void
+    ) {
+        statsObservers[participantID] = callback
+        if let stats = latestParticipantStats[participantID] {
+            callback(stats.bridgedDictionary, nil)
+        }
+    }
+
+    public func stopObservingParticipantStats(_ participantID: String) {
+        statsObservers[participantID] = nil
+    }
+
+    /// Subscribes to the raw `localStats` payload for this endpoint, with the same fields as
+    /// `remoteStats.stats` plus `bridgeCount`. The callback fires immediately with the cached
+    /// payload (if any), then on every new lib broadcast. One callback is kept; registering
+    /// again replaces it.
+    public func observeLocalStats(_ callback: @escaping ([String: Any]?) -> Void) {
+        localStatsObserver = callback
+        if let stats = latestLocalStats { callback(stats.bridgedDictionary) }
+    }
+
+    public func stopObservingLocalStats() {
+        localStatsObserver = nil
+    }
+
+    private func notifyStatsObserver(
+        _ id: String,
+        _ stats: JSONValue?,
+        error: NSError? = nil
+    ) {
+        guard let callback = statsObservers[id] else { return }
+        callback(stats?.bridgedDictionary, error)
+        if error != nil { statsObservers[id] = nil }
+    }
+
+    /// Delivers the terminal-state callback once per meeting. `message` is the server/host
+    /// detail, empty for a local leave or disconnect.
+    private func reportMeetingEnd(_ reason: JitsiMeetingEndReason, message: String = "") {
+        guard !meetingEndReported else { return }
+        meetingEndReported = true
+        if Thread.isMainThread {
+            delegate?.jitsiDidEndMeetingWithReason?(reason, message: message)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.delegate?.jitsiDidEndMeetingWithReason?(reason, message: message)
+            }
+        }
     }
 
     /// Latest 0...1 microphone level per participant; `"local"` is this endpoint.
@@ -2294,6 +2393,7 @@ public final class JitsiSDK: NSObject {
         await JitsiMeet.shared.engine?.disconnect()
         lastError = "Connection lost. Leave and rejoin to continue."
         publishState()
+        reportMeetingEnd(.connectionLost, message: lastError ?? "")
     }
 
     /// Knocks in the room's lobby after a members-only failure, matching upstream
@@ -2426,6 +2526,8 @@ public final class JitsiSDK: NSObject {
         case .conferenceJoined:
             isJoined = true
             hasJoined = true
+            // One terminal callback per join: a successful (re)join opens a new window.
+            meetingEndReported = false
             requiresPassword = false
             if localJoinedAt == nil { localJoinedAt = Date() }
             recomputeMeetingTiming()
@@ -2465,6 +2567,12 @@ public final class JitsiSDK: NSObject {
             participantQualityLevels = [:]
             discardRemoteCanvases(notify: true)
             lastError = reason
+            // A leave or a switch already reported its own reason; an unsolicited left from
+            // a room this endpoint had joined is a dropped connection. A reconnect in flight
+            // owns the terminal report and will deliver it if its quota runs out.
+            if hasJoined, !isSwitchingRoom, rejoinTask == nil {
+                reportMeetingEnd(.connectionLost, message: reason ?? "")
+            }
         case .lobbyWaitingForHost(let waiting):
             isWaitingForHost = waiting
             // The façade reports the flag before the failure, but a knock that resolved
@@ -2490,12 +2598,29 @@ public final class JitsiSDK: NSObject {
                 requiresPassword = true
                 lastError = Self.passwordRequiredMessage
                 publishState()
+            } else if case .remote(let name) = error, name == Self.conferenceDestroyedError {
+                let detail = "The meeting has ended."
+                isWaitingInLobby = false
+                isWaitingForHost = false
+                lastError = detail
+                publishState()
+                reportMeetingEnd(.endedByHost, message: detail)
             } else {
                 let wasWaiting = isWaitingInLobby
                 isWaitingInLobby = false
                 isWaitingForHost = false
                 lastError = error.localizedDescription
                 if wasWaiting { publishState() }
+            }
+        case .selfKicked(let actor, let reason, let replaced):
+            if replaced {
+                reportMeetingEnd(.replacedByAnotherSession, message: reason)
+            } else {
+                var detail = reason
+                if let actor, !actor.isEmpty {
+                    detail = detail.isEmpty ? "Removed by \(actor)" : "\(detail) (by \(actor))"
+                }
+                reportMeetingEnd(.kicked, message: detail)
             }
         case .connectionLost(let reason):
             // The lib already disposed the local tracks and can no longer resume this
@@ -2510,6 +2635,11 @@ public final class JitsiSDK: NSObject {
             instability = min(instability + 1, Self.maxInstability)
             publishState()
             scheduleRejoin()
+            // No recoverable session to rebuild (for example a dropped preview): nothing
+            // will retry, so this drop is terminal right away.
+            if rejoinTask == nil {
+                reportMeetingEnd(.connectionLost, message: reason ?? "")
+            }
         case .tokenExpired:
             lastError = "Session token expired"
             publishState()
@@ -2524,8 +2654,39 @@ public final class JitsiSDK: NSObject {
             // the broadcast extension can stop without an error, and a rejoin re-publishes.
             syncScreenSharing()
             publishState()
+        case .participantLeft(let participant):
+            latestParticipantStats[participant.id] = nil
+            notifyStatsObserver(
+                participant.id,
+                nil,
+                error: NSError(
+                    domain: "org.jitsi.sdk.stats",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "participantLeft"]
+                )
+            )
+            publishState()
+        case .participantStats(let id, let raw):
+            Task { @MainActor in
+                // Merge the lib's per-endpoint figures with the peer connection's per-track
+                // records so one callback can paint the reference client's whole panel.
+                let statistics = try? await JitsiMeet.shared.engine?.statisticsSnapshot()
+                let tracks = conference?.remoteTracks.values
+                    .filter { $0.owner == id }
+                    .map(\.snapshot) ?? []
+                let merged = ParticipantStatsMerger.merge(
+                    raw: raw, statistics: statistics, tracks: tracks
+                )
+                latestParticipantStats[id] = merged
+                notifyStatsObserver(id, merged)
+                publishState()
+            }
+        case .localStats(let raw):
+            latestLocalStats = raw
+            localStatsObserver?(raw.bridgedDictionary)
+            publishState()
         case .remoteTrackAdded, .remoteTrackRemoved,
-             .trackMuteChanged, .participantMuted, .participantJoined, .participantLeft,
+             .trackMuteChanged, .participantMuted, .participantJoined,
              .participantDisplayNameChanged, .participantAvatarChanged, .participantEmailChanged,
              .participantRoleChanged, .participantPropertyChanged, .raisedHandChanged,
              .dominantSpeakerChanged, .conferencePropertiesChanged, .lobbyUserJoined,
@@ -3070,11 +3231,21 @@ public final class JitsiSDK: NSObject {
         for mediaType in muteBatchTasks.keys { muteBatchTasks[mediaType]?.cancel() }
         muteBatchTasks.removeAll()
         muteBatchWindow.removeAll()
+        for id in ids { latestParticipantStats[id] = nil }
         guard notify else { return }
         // A share cannot outlive the room: report the stop before the tiles disappear.
         for id in sharers { delegate?.jitsiDidStopRemoteScreenShare?(id) }
         for id in ids {
             delegate?.jitsiDidLeaveRemoteParticipant?(id)
+            notifyStatsObserver(
+                id,
+                nil,
+                error: NSError(
+                    domain: "org.jitsi.sdk.stats",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "conferenceLeft"]
+                )
+            )
         }
     }
 
@@ -3213,6 +3384,10 @@ public final class JitsiSDK: NSObject {
             "e2eeEnabled": conference?.e2eeEnabled ?? false,
             "visitorsSupported": conference?.visitorsSupported ?? false,
             "participants": participants(),
+            // Raw per-endpoint samples, keyed by MUC id, for hosts that cannot use the
+            // per-participant observer API.
+            "participantStats": latestParticipantStats.mapValues(\.bridgedDictionary),
+            "localStats": latestLocalStats?.bridgedDictionary ?? [:],
             "localAudioLevel": participantAudioLevels["local"] ?? 0,
             // good/fair/poor for this endpoint; "unknown" until the first stats sample.
             "localConnectionQuality": participantQualityLevels["local"]
@@ -3479,6 +3654,24 @@ public protocol JitsiSDKDelegate: AnyObject {
     /// Called after every connection, participant, track or mute change.
     func jitsiDidChangeState(_ state: [String: Any])
 
+    /// The meeting reached a terminal state. Delivered once per join; the enum says why and
+    /// `message` carries the host/server detail (empty for a local leave):
+    ///
+    /// - `.leftByUser`: this endpoint called `leave` or `disconnect`.
+    /// - `.endedByHost`: a moderator ended the room (`conference.destroyed`); the message is
+    ///   "The meeting has ended.".
+    /// - `.kicked`: a moderator removed this participant; the message is the server reason,
+    ///   with the actor appended when one is supplied.
+    /// - `.replacedByAnotherSession`: another session joined with the same JWT.
+    /// - `.connectionLost`: the automatic reconnect exhausted its attempts, or no reconnect
+    ///   could be started; the message is the last reconnect error.
+    ///
+    /// A reconnect that eventually succeeds does not fire this callback.
+    @objc optional func jitsiDidEndMeetingWithReason(
+        _ reason: JitsiMeetingEndReason,
+        message: String
+    )
+
     /// Raw meeting events that have no dedicated state change (chat, endpoint messages,
     /// recording, E2EE and so on).
     @objc optional func jitsiDidReceiveEvent(_ name: String, payload: [String: Any])
@@ -3639,6 +3832,8 @@ private extension MeetingEvent {
         case .visitorsRejection: return "visitorsRejection"
         case .bridgeBweStatsReceived: return "bridgeBweStatsReceived"
         case .endpointStatsReceived: return "endpointStatsReceived"
+        case .participantStats: return "participantStats"
+        case .localStats: return "localStats"
         case .encodeTimeStatsReceived: return "encodeTimeStatsReceived"
         case .inboundVideoStatsReceived: return "inboundVideoStatsReceived"
         case .beforeStatisticsDisposed: return "beforeStatisticsDisposed"
@@ -3785,8 +3980,10 @@ private extension MeetingEvent {
             return ["message": convert(message)]
         case .bridgeBweStatsReceived(let bandwidth):
             return ["bandwidth": bandwidth]
-        case .endpointStatsReceived(let id, let stats):
+        case .endpointStatsReceived(let id, let stats), .participantStats(let id, let stats):
             return ["id": id, "stats": convert(stats)]
+        case .localStats(let stats):
+            return stats.bridgedDictionary
         case .encodeTimeStatsReceived(let payload), .inboundVideoStatsReceived(let payload):
             return convert(payload) as? [String: Any] ?? [:]
         case .selfKicked(let actor, let reason, let replaced):

@@ -1367,4 +1367,80 @@ final class MeetingProductTests: XCTestCase {
         XCTAssertNil(model.meetingTiming?.timeLimit,
                      "only the room itself may set the enforced limit")
     }
+
+    /// The observer must receive the raw lib payload, not a pre-digested model: nested
+    /// `packetLoss`/`bitrate` objects have to reach the app unchanged.
+    func testParticipantStatsAreExposedRawForOneRemote() async {
+        let model = await joinedModel()
+        JitsiMeet.shared.events.publish(.participantStats("p1", .object([
+            "connectionQuality": .number(8),
+            "packetLoss": .object(["upload": .number(3.5), "download": .number(1.25)]),
+            "bitrate": .object(["upload": .number(420), "download": .number(900)]),
+            "jvbRTT": .number(55),
+            "maxEnabledResolution": .number(720),
+            "serverRegion": .string("eu")
+        ])))
+        await waitUntil { model.participantStats["p1"] != nil }
+
+        let stats = try? XCTUnwrap(model.participantStats["p1"])
+        XCTAssertEqual(stats?["connectionQuality"]?.doubleValue, 8)
+        XCTAssertEqual(stats?["packetLoss"]?["upload"]?.doubleValue, 3.5)
+        XCTAssertEqual(stats?["packetLoss"]?["download"]?.doubleValue, 1.25)
+        XCTAssertEqual(stats?["bitrate"]?["download"]?.doubleValue, 900)
+        XCTAssertEqual(stats?["jvbRTT"]?.doubleValue, 55)
+        XCTAssertEqual(stats?["maxEnabledResolution"]?.intValue, 720)
+        XCTAssertEqual(stats?["serverRegion"]?.stringValue, "eu")
+    }
+
+    /// The observer dictionary combines lib stats with the peer connection's per-track records:
+    /// resolution, frame rate, codec and SSRC must land next to the raw lib fields.
+    func testParticipantStatsMergeAddsTrackMediaFields() {
+        let raw = JSONValue.object(["connectionQuality": .number(8)])
+        let statistics = JSONValue.object(["records": .array([
+            .object(["type": .string("codec"), "id": .string("c1"), "mimeType": .string("audio/opus")]),
+            .object(["type": .string("codec"), "id": .string("c2"), "mimeType": .string("video/VP8")]),
+            .object([
+                "type": .string("inbound-rtp"), "kind": .string("audio"),
+                "ssrc": .number(3714194604), "codecId": .string("c1")
+            ]),
+            .object([
+                "type": .string("inbound-rtp"), "kind": .string("video"),
+                "ssrc": .number(97854392), "codecId": .string("c2"),
+                "frameWidth": .number(720), "frameHeight": .number(1280),
+                "framesPerSecond": .number(30)
+            ])
+        ])])
+        let tracks = [
+            TrackSnapshot(id: "a", mediaType: .audio, isLocal: false, ssrc: 3714194604),
+            TrackSnapshot(id: "v", mediaType: .video, isLocal: false, ssrc: 97854392)
+        ]
+
+        let merged = ParticipantStatsMerger.merge(raw: raw, statistics: statistics, tracks: tracks)
+        XCTAssertEqual(merged["connectionQuality"]?.doubleValue, 8, "raw keys survive")
+        XCTAssertEqual(merged["audioSsrc"]?.intValue, 3714194604)
+        XCTAssertEqual(merged["videoSsrc"]?.intValue, 97854392)
+        XCTAssertEqual(merged["audioCodec"]?.stringValue, "opus")
+        XCTAssertEqual(merged["videoCodec"]?.stringValue, "VP8")
+        XCTAssertEqual(merged["resolution"]?["width"]?.intValue, 720)
+        XCTAssertEqual(merged["resolution"]?["height"]?.intValue, 1280)
+        XCTAssertEqual(merged["frameRate"]?.doubleValue, 30)
+    }
+
+    /// The local stats payload is a separate broadcast and must retain its own fields.
+    func testLocalStatsAreExposedRaw() async {
+        let model = await joinedModel()
+        JitsiMeet.shared.events.publish(.localStats(.object([
+            "connectionQuality": .number(72),
+            "packetLoss": .object(["upload": .number(0.5), "download": .number(0)]),
+            "jvbRTT": .number(40),
+            "bridgeCount": .number(1)
+        ])))
+        await waitUntil { model.localStats != nil }
+
+        let stats = try? XCTUnwrap(model.localStats)
+        XCTAssertEqual(stats?["connectionQuality"]?.intValue, 72)
+        XCTAssertEqual(stats?["packetLoss"]?["upload"]?.doubleValue, 0.5)
+        XCTAssertEqual(stats?["jvbRTT"]?.doubleValue, 40)
+        XCTAssertEqual(stats?["bridgeCount"]?.intValue, 1)
+    }
 }

@@ -385,6 +385,21 @@ typedef SWIFT_ENUM(NSInteger, JitsiLogLevel, closed) {
   JitsiLogLevelError = 4,
 };
 
+/// Why a meeting reached a terminal state. Delivered once per join by
+/// <code>jitsiDidEndMeetingWithReason:message:</code>.
+typedef SWIFT_ENUM(NSInteger, JitsiMeetingEndReason, closed) {
+/// This endpoint called <code>leave</code> (or <code>disconnect</code>) itself.
+  JitsiMeetingEndReasonLeftByUser = 0,
+/// A moderator ended the room for everyone (<code>conference.destroyed</code>).
+  JitsiMeetingEndReasonEndedByHost = 1,
+/// A moderator removed this participant from the room.
+  JitsiMeetingEndReasonKicked = 2,
+/// Another session authenticated with the same JWT replaced this one.
+  JitsiMeetingEndReasonReplacedByAnotherSession = 3,
+/// The automatic reconnect exhausted its attempts.
+  JitsiMeetingEndReasonConnectionLost = 4,
+};
+
 @class NSDate;
 @class NSNumber;
 /// Meeting clock snapshot handed to the ObjC delegate.
@@ -741,6 +756,22 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// Participant rows: <code>id</code>, <code>displayName</code>, <code>role</code>, <code>raisedHand</code>, <code>tracks</code>, mic/camera
 /// mute flags, and the live <code>audioLevel</code>/<code>isSpeaking</code> pair.
 - (NSArray<NSDictionary<NSString *, id> *> * _Nonnull)participants SWIFT_WARN_UNUSED_RESULT;
+/// Subscribes to the raw <code>remoteStats.stats</code> payload for one remote, exactly as
+/// lib-jitsi-meet broadcast it (<code>connectionQuality</code>, <code>packetLoss{upload,download}</code>,
+/// <code>bitrate{upload,download}</code>, <code>jvbRTT</code>, <code>maxEnabledResolution</code>, <code>serverRegion</code>). The
+/// callback fires on the main queue immediately with the cached payload (if any), then on
+/// every new broadcast (roughly every 2 s). One callback per participant; registering again
+/// replaces it, and <code>stopObservingParticipantStats:</code> releases it.
+/// On <code>participantLeft</code> the callback fires once with <code>stats == nil</code> and an error whose code
+/// is 2, then is removed.
+- (void)observeParticipantStats:(NSString * _Nonnull)participantID callback:(void (^ _Nonnull)(NSDictionary<NSString *, id> * _Nullable, NSError * _Nullable))callback;
+- (void)stopObservingParticipantStats:(NSString * _Nonnull)participantID;
+/// Subscribes to the raw <code>localStats</code> payload for this endpoint, with the same fields as
+/// <code>remoteStats.stats</code> plus <code>bridgeCount</code>. The callback fires immediately with the cached
+/// payload (if any), then on every new lib broadcast. One callback is kept; registering
+/// again replaces it.
+- (void)observeLocalStats:(void (^ _Nonnull)(NSDictionary<NSString *, id> * _Nullable))callback;
+- (void)stopObservingLocalStats;
 /// Latest 0…1 microphone level per participant; <code>"local"</code> is this endpoint.
 - (NSDictionary<NSString *, NSNumber *> * _Nonnull)audioLevels SWIFT_WARN_UNUSED_RESULT;
 /// Local track rows: <code>id</code>, <code>mediaType</code>, <code>videoType</code>, <code>deviceID</code>, <code>muted</code>, <code>label</code>.
@@ -758,6 +789,30 @@ SWIFT_PROTOCOL_NAMED("JitsiSDKDelegate")
 /// Called after every connection, participant, track or mute change.
 - (void)jitsiDidChangeState:(NSDictionary<NSString *, id> * _Nonnull)state;
 @optional
+/// The meeting reached a terminal state. Delivered once per join; the enum says why and
+/// <code>message</code> carries the host/server detail (empty for a local leave):
+/// <ul>
+///   <li>
+///     <code>.leftByUser</code>: this endpoint called <code>leave</code> or <code>disconnect</code>.
+///   </li>
+///   <li>
+///     <code>.endedByHost</code>: a moderator ended the room (<code>conference.destroyed</code>); the message is
+///     “The meeting has ended.”.
+///   </li>
+///   <li>
+///     <code>.kicked</code>: a moderator removed this participant; the message is the server reason,
+///     with the actor appended when one is supplied.
+///   </li>
+///   <li>
+///     <code>.replacedByAnotherSession</code>: another session joined with the same JWT.
+///   </li>
+///   <li>
+///     <code>.connectionLost</code>: the automatic reconnect exhausted its attempts, or no reconnect
+///     could be started; the message is the last reconnect error.
+///   </li>
+/// </ul>
+/// A reconnect that eventually succeeds does not fire this callback.
+- (void)jitsiDidEndMeetingWithReason:(enum JitsiMeetingEndReason)reason message:(NSString * _Nonnull)message;
 /// Raw meeting events that have no dedicated state change (chat, endpoint messages,
 /// recording, E2EE and so on).
 - (void)jitsiDidReceiveEvent:(NSString * _Nonnull)name payload:(NSDictionary<NSString *, id> * _Nonnull)payload;

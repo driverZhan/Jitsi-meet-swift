@@ -1133,11 +1133,21 @@ public final class JSMeetingEngine: MeetingEngine {
             // good/fair/poor label is app-level in the lib, so it is left empty here.
             let isRemote = name == "remoteStats"
             let stats = isRemote ? (payload["stats"] ?? payload) : payload
+            let remoteID = isRemote ? payload["id"]?.stringValue : nil
             event = .connectionQualityLevel(
                 digital: Int(stats["connectionQuality"]?.doubleValue ?? -1),
                 summary: "",
-                participantID: isRemote ? payload["id"]?.stringValue : nil
+                participantID: remoteID
             )
+            // Keep the full per-endpoint record as its own event so apps can subscribe to a
+            // single participant. The quality-only event above stays for existing consumers.
+            if let remoteID, !remoteID.isEmpty {
+                continuation?.yield(.participantStats(remoteID, stats))
+            } else if !isRemote {
+                // Same raw payload for this endpoint; the quality-only event above cannot
+                // carry packetLoss/bitrate/RTT, so observers get the untouched dictionary.
+                continuation?.yield(.localStats(payload))
+            }
         case "chatMessage":
             event = .chatMessage(
                 from: payload["from"]?.stringValue ?? "",
@@ -1189,6 +1199,7 @@ public final class JSMeetingEngine: MeetingEngine {
             isLocal: payload["isLocal"]?.boolValue ?? false,
             muted: payload["muted"]?.boolValue ?? false,
             videoType: VideoType(rawValue: payload["videoType"]?.stringValue ?? "") ?? .noVideo,
+            ssrc: payload["ssrc"]?.intValue,
             deviceID: payload["deviceID"]?.stringValue,
             label: payload["label"]?.stringValue ?? ""
         )
@@ -1204,6 +1215,7 @@ private extension JSONValue {
             isLocal: self["isLocal"]?.boolValue ?? false,
             muted: self["muted"]?.boolValue ?? false,
             videoType: VideoType(rawValue: self["videoType"]?.stringValue ?? "") ?? .noVideo,
+            ssrc: self["ssrc"]?.intValue,
             deviceID: self["deviceID"]?.stringValue ?? self["deviceId"]?.stringValue,
             label: self["label"]?.stringValue ?? ""
         )

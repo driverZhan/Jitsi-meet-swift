@@ -119,6 +119,8 @@ public struct TrackSnapshot: Sendable, Equatable {
     public var isLocal: Bool
     public var muted: Bool
     public var videoType: VideoType
+    /// Remote SSRC, used to match WebRTC `inbound-rtp` stats to this participant's track.
+    public var ssrc: Int?
     public var deviceID: String?
     public var label: String
 
@@ -128,6 +130,7 @@ public struct TrackSnapshot: Sendable, Equatable {
         isLocal: Bool,
         muted: Bool = false,
         videoType: VideoType = .noVideo,
+        ssrc: Int? = nil,
         deviceID: String? = nil,
         label: String = ""
     ) {
@@ -136,6 +139,7 @@ public struct TrackSnapshot: Sendable, Equatable {
         self.isLocal = isLocal
         self.muted = muted
         self.videoType = videoType
+        self.ssrc = ssrc
         self.deviceID = deviceID
         self.label = label
     }
@@ -635,3 +639,72 @@ public enum JSONValue: Sendable, Equatable {
         }
     }
 }
+
+/// Combines the raw lib `remoteStats.stats` payload with per-track figures from WebRTC
+/// `getStats()` records, so one observer callback can paint the same panel the reference
+/// client shows: quality, bitrate and loss from the lib, resolution, frame rate, codec and
+/// SSRC from the peer connection. The result keeps every key of the raw payload and only
+/// appends keys for which a matching track was found.
+public enum ParticipantStatsMerger {
+    public static func merge(
+        raw: JSONValue,
+        statistics: JSONValue?,
+        tracks: [TrackSnapshot]
+    ) -> JSONValue {
+        var entries = raw.objectValue
+        guard let statistics else { return .object(entries) }
+
+        let records = statistics["records"]?.arrayValue ?? []
+        var codecs: [String: String] = [:]
+        for record in records where record["type"]?.stringValue == "codec" {
+            if let id = record["id"]?.stringValue, let mime = record["mimeType"]?.stringValue {
+                codecs[id] = mime
+            }
+        }
+
+        let wanted = Dictionary(
+            tracks.compactMap { track -> (Int, TrackSnapshot)? in
+                guard let ssrc = track.ssrc else { return nil }
+                return (ssrc, track)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var matchedAudio = false
+        var matchedVideo = false
+        for record in records where record["type"]?.stringValue == "inbound-rtp" {
+            let ssrc = record["ssrc"]?.intValue
+                ?? record["ssrc"]?.stringValue.flatMap(Int.init)
+            guard let ssrc, let track = wanted[ssrc] else { continue }
+            let codec = record["codecId"]?.stringValue.flatMap { codecs[$0] }
+
+            if track.mediaType == .audio {
+                entries["audioSsrc"] = .number(Double(ssrc))
+                if let codec { entries["audioCodec"] = .string(shortCodec(codec)) }
+                matchedAudio = true
+            } else {
+                entries["videoSsrc"] = .number(Double(ssrc))
+                if let codec { entries["videoCodec"] = .string(shortCodec(codec)) }
+                if let width = record["frameWidth"]?.intValue,
+                   let height = record["frameHeight"]?.intValue {
+                    entries["resolution"] = .object([
+                        "width": .number(Double(width)),
+                        "height": .number(Double(height))
+                    ])
+                }
+                if let fps = record["framesPerSecond"]?.doubleValue {
+                    entries["frameRate"] = .number(fps)
+                }
+                matchedVideo = true
+            }
+            if matchedAudio && matchedVideo { break }
+        }
+        return .object(entries)
+    }
+
+    /// "audio/opus" → "opus", "video/VP8" → "VP8".
+    private static func shortCodec(_ mime: String) -> String {
+        mime.split(separator: "/").last.map(String.init) ?? mime
+    }
+}
+

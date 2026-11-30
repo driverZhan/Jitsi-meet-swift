@@ -302,6 +302,7 @@
       isLocal: track.isLocal(),
       muted: track.isMuted(),
       videoType: track.getVideoType ? track.getVideoType() : undefined,
+      ssrc: track.getSsrc ? (track.getSsrc() ?? null) : null,
       deviceID: track.deviceId || (nativeUnderlying && nativeUnderlying.deviceId),
       label: (nativeUnderlying && nativeUnderlying.label) || ''
     };

@@ -178,6 +178,11 @@ public final class MeetingSession: ObservableObject {
     /// Per-participant quality figures, keyed like `tiles` (`"local"` for this endpoint).
     /// Fed by the lib's local/remote stats events and used for the canvas badge.
     @Published public private(set) var connectionQualityLevels: [ParticipantID: Int] = [:]
+    /// Raw `remoteStats.stats` payload per remote, from lib-jitsi-meet's `REMOTE_STATS_UPDATED`.
+    /// Use `stats(for:)` for a live stream instead of polling this dictionary.
+    @Published public private(set) var participantStats: [ParticipantID: JSONValue] = [:]
+    /// Raw `localStats` payload for this endpoint, as broadcast by lib-jitsi-meet.
+    @Published public private(set) var localStats: JSONValue?
     /// Meeting start anchor and time limit. Updated whenever better information arrives;
     /// `onMeetingTiming` fires once with the snapshot taken after the join handshake.
     @Published public private(set) var meetingTiming: MeetingTiming?
@@ -591,6 +596,8 @@ public final class MeetingSession: ObservableObject {
         lobbyUsers = []
         avModeration = [:]
         connectionQualityLevels = [:]
+        participantStats = [:]
+        localStats = nil
         resetMeetingTiming()
         muteBatchTasks.values.forEach { $0.cancel() }
         muteBatchTasks = [:]
@@ -1639,6 +1646,19 @@ public final class MeetingSession: ObservableObject {
             if case .string(let status) = payload["status"] {
                 isRecording = status == "on" || status == "processing"
             }
+        case .participantStats(let id, let raw):
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let statistics = try? await JitsiMeet.shared.engine?.statisticsSnapshot()
+                let tracks = conference?.remoteTracks.values
+                    .filter { $0.owner == id }
+                    .map(\.snapshot) ?? []
+                participantStats[id] = ParticipantStatsMerger.merge(
+                    raw: raw, statistics: statistics, tracks: tracks
+                )
+            }
+        case .localStats(let raw):
+            localStats = raw
         case .connectionQualityLevel(let digital, let summary, let participantID):
             // Local stats arrive without an id; remote stats carry the owner's MUC id.
             let key = participantID ?? Tile.localID
@@ -2043,6 +2063,48 @@ public final class MeetingSession: ObservableObject {
         muteBatchWindow[mediaType] = nil
         guard ids.count >= Self.muteBatchMinimumParticipants, let handler = onHostMuteAll else { return }
         handler(HostMuteAll(mediaType: mediaType, participantIDs: ids.sorted()))
+    }
+
+    /// Live raw `remoteStats.stats` payload for one remote. Yields the cached value first (when
+    /// one exists), then one value on each bridge broadcast (~2 s), until the caller cancels.
+    /// The same value is kept in `participantStats` for SwiftUI views that prefer state.
+    public func stats(for participantID: ParticipantID) -> AsyncStream<JSONValue> {
+        let id = participantID
+        return AsyncStream<JSONValue> { continuation in
+            var subscription: Subscription? = JitsiMeet.shared.events.subscribe { event in
+                guard case .participantStats(let eventID, _) = event, eventID == id else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let current = self.participantStats[id] else { return }
+                    continuation.yield(current)
+                }
+            }
+            continuation.onTermination = { _ in
+                subscription?.unsubscribe()
+                subscription = nil
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.participantStats[id] else { return }
+                continuation.yield(current)
+            }
+        }
+    }
+
+    /// Live raw `localStats` payload for this endpoint, with the same fields plus `bridgeCount`.
+    public func localStatsStream() -> AsyncStream<JSONValue> {
+        AsyncStream<JSONValue> { continuation in
+            var subscription: Subscription? = JitsiMeet.shared.events.subscribe { event in
+                guard case .localStats(let payload) = event else { return }
+                continuation.yield(payload)
+            }
+            continuation.onTermination = { _ in
+                subscription?.unsubscribe()
+                subscription = nil
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.localStats else { return }
+                continuation.yield(current)
+            }
+        }
     }
 
     /// "good"/"fair"/"poor" from the lib's 0...100 figure, using the reference client's

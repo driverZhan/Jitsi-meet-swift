@@ -86,6 +86,15 @@ public enum MeetingEvent: Sendable {
     case bridgeBweStatsReceived(Double)
     /// Stats the bridge sent about `participantID` over the data channel.
     case endpointStatsReceived(ParticipantID, JSONValue)
+    /// lib-jitsi-meet's per-endpoint connection quality broadcast (`REMOTE_STATS_UPDATED`),
+    /// kept raw so apps can observe a single participant's figures live. The fields are
+    /// `{ connectionQuality, packetLoss{upload,download}, bitrate{upload,download}, jvbRTT,
+    /// maxEnabledResolution, serverRegion }`.
+    case participantStats(ParticipantID, JSONValue)
+    /// Raw payload of the lib's `LOCAL_STATS_UPDATED`: this endpoint's own figures
+    /// (`connectionQuality`, `packetLoss{upload,download}`, `bitrate{upload,download}`,
+    /// `jvbRTT`, `maxEnabledResolution`, `serverRegion`, `bridgeCount`).
+    case localStats(JSONValue)
     /// Outbound RTP stats. The payload is `{ peerConnection, stats }`, with stats keyed by
     /// SSRC, because lib-jitsi-meet hands over its own `TraceablePeerConnection` and a Map.
     case encodeTimeStatsReceived(JSONValue)

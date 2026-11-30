@@ -516,8 +516,9 @@ JitsiSDK.shared.preferredAudioOutput = JitsiAudioOutputRouteReceiver;  // 默认
 `isWaitingInLobby`、`isWaitingForHost`、`requiresPassword`、`isNetworkOnline`、
 `isAudioMuted`、`isVideoMuted`、`isScreenSharing`、`isLocked`、`e2eeEnabled`、
 `visitorsSupported`、`participants`、`localTracks`、`remoteTracks`、
-`localAudioLevel`、`localIsSpeaking`、`localConnectionQuality`、`breakoutRooms`、`breakoutRoomsState`；
-以及可选的 `lastError`、`serverRegion`、`serverShard`、`audioOutputRoute`。
+`localAudioLevel`、`localIsSpeaking`、`localConnectionQuality`、`participantStats`、
+`breakoutRooms`、`breakoutRoomsState`；以及可选的 `lastError`、`serverRegion`、`serverShard`、
+`audioOutputRoute`、`localStats`。`participantStats` 按 MUC id 索引，值是 LJM 原始 stats 字典。
 
 房间能力走 `conferenceState()`：`isModerator`、`lobbySupported`、`lobbyEnabled`、
 `authRequired`、`passwordRequired`、`isLocked`、`canEndConference`、`e2eeEnabled`、
@@ -539,6 +540,45 @@ JitsiSDK.shared.preferredAudioOutput = JitsiAudioOutputRouteReceiver;  // 默认
 | `jitsiDidChangeAVModeration:enabled:actorID:` | AV moderation 开关 |
 | `jitsiDidMuteAllRemotes:participantIDs:` | 主持人“静音所有人”启发式 |
 | `jitsiDidJoinMeetingTiming:` | 入会后一次，交付会议锚点与时限 |
+| `jitsiDidEndMeetingWithReason:message:` | 会议进入终态，每次入会一次；`reason` 是原因枚举，`message` 是具体说明 |
+
+`jitsiDidEndMeetingWithReason:message:` 的重连成功不回调，只有真正结束才回调一次：
+
+```objc
+- (void)jitsiDidEndMeetingWithReason:(JitsiMeetingEndReason)reason message:(NSString *)message {
+    switch (reason) {
+        case JitsiMeetingEndReasonLeftByUser:  // 本机 leave / disconnect，message 为空
+        case JitsiMeetingEndReasonEndedByHost: // 主持人结束会议，message = "The meeting has ended."
+        case JitsiMeetingEndReasonKicked:      // 被主持人移除，message 带服务器原因和踢人者
+        case JitsiMeetingEndReasonReplacedByAnotherSession: // 同一 JWT 的新会话顶替本会话
+        case JitsiMeetingEndReasonConnectionLost: // 自动重连耗尽或无法重连，message 是最后错误
+            [self showEndScreenWithReason:reason detail:message];
+    }
+}
+```
+
+实时数据用订阅 API（不在 delegate 上），回调的是 LJM 原始字典：
+
+```objc
+[sdk observeParticipantStats:participantID callback:^(NSDictionary *stats, NSError *error) {
+    if (error) return;                       // participantLeft，error.code == 2
+    // stats[@"connectionQuality"] / stats[@"packetLoss"][@"upload"] / stats[@"jvbRTT"] …
+}];
+[sdk stopObservingParticipantStats:participantID];
+
+[sdk observeLocalStats:^(NSDictionary *stats) {   // localStats 原始 payload，多一个 bridgeCount
+    // stats[@"jvbRTT"] …
+}];
+[sdk stopObservingLocalStats];
+```
+
+注册时先给一次缓存值，之后每次 bridge 上报（约 2 秒）回调一次；远端按 id 各一个回调，本机一个。
+
+远端回调字典还叠加了按 SSRC 关联的 WebRTC 轨道统计：`audioSsrc`、`videoSsrc`、
+`resolution{width,height}`、`frameRate`、`audioCodec`、`videoCodec`（来自 `getStats()` 的
+`inbound-rtp` 与 `codec` 记录）。simulcast 下分辨率是当前接收层，无匹配轨道时这些键不出现。
+`localStats` 仍是本机原始 payload，不做合并。SwiftUI 侧是 `MeetingSession.stats(for:)`、
+`localStatsStream()`、`@Published var participantStats` 和 `localStats`。
 
 ### 10.3 透传事件
 

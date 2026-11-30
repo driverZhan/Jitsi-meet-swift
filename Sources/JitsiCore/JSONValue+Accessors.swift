@@ -41,4 +41,22 @@ public extension JSONValue {
         if case .null = self { return false }
         return true
     }
+
+    /// Foundation bridge for ObjC observers that hand the raw lib payload to the app.
+    var bridgedValue: Any {
+        switch self {
+        case .null: return NSNull()
+        case .bool(let value): return value
+        case .number(let value): return value
+        case .string(let value): return value
+        case .array(let values): return values.map(\.bridgedValue)
+        case .object(let entries): return entries.mapValues(\.bridgedValue)
+        }
+    }
+
+    /// The stats payloads are objects; return an empty dictionary for anything else.
+    var bridgedDictionary: [String: Any] {
+        if case .object(let entries) = self { return entries.mapValues(\.bridgedValue) }
+        return [:]
+    }
 }
