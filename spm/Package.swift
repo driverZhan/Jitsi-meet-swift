@@ -32,7 +32,7 @@ let package = Package(
         .binaryTarget(
             name: "LJMeetBinary",
             url: "https://github.com/driverZhan/Jitsi-meet-swift/releases/download/1.0.9/LJMeet.xcframework.zip",
-            checksum: "633498a191346ec5d0d48f40bb2df67255223cea9dc48e7ba67b2e262bc0b40c"
+            checksum: "ce1537095f58e01e28faa990ef7a74f482e9c6c96d6e3f82cd637db18635fe1d"
         ),
 
         // The exact libwebrtc build the framework was compiled against (Jitsi official M155).

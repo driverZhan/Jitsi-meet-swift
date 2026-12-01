@@ -156,7 +156,8 @@ UI 层是可选皮肤：`JitsiUI` 里没有任何私有状态，全部输入都�
   非静音参与者显示 `AudioLevelMeter`，摄像头关闭时盖 `video.slash.fill`。
 * `AudioLevelMeter(level:)`：4 格音量条（0...1），全部填满时视为满格说话；自定义 tile 可直接放。
 * `ParticipantCanvas` / `ParticipantCanvasStyle`：单人自更新画布（视频 fill/fit、头像占位及位置/大小、
-  名称位置/字号、说话描边、麦克风徽标、举手、连接质量徽标），由 `MeetingSession.onRemoteCanvasJoined`
+  名称位置/字号、说话描边、麦克风徽标（图标可换成任意 `Image`）、举手、连接质量徽标、说明行圆角
+  底板及颜色），由 `MeetingSession.onRemoteCanvasJoined`
   交付，适配自由布局；`ParticipantCanvasContent` 是同一套外观的会话无关版本，供非 SwiftUI 宿主复用。
 * `MeetingTimerText(session:style:)`：会议时钟（已用 / 剩余 / 已用+上限），每秒刷新，
   数据来自 `MeetingSession.meetingTiming` 与 `onMeetingTiming`。
@@ -286,6 +287,20 @@ canvas?
 `nameFontSize` 控制底部说明行（麦克风电平 + 名称）的位置与字号。位置值是 `.center` /
 `.topLeading` / `.topTrailing` / `.bottomLeading` / `.bottomTrailing`。改名后
 `canvas.displayName` 仍是交付时的名字，实时名字用 `canvas.tile()?.displayName`。
+
+说明行的外观也整套可换：`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 用任意 `Image`
+（`Image("own-mic")`、`Image(uiImage:)` 都行，传 `nil` 不画图标），默认是 SF Symbol
+`mic.slash.fill` / `mic.fill`；图标按 `nameFontSize + 4` 缩放。非静音时电平条优先，
+把 `showsAudioLevel` 关掉才会显示 `unmutedMicrophoneIcon`。整行（举手、麦克风徽标、名称）坐在
+`captionBackgroundColor`（默认 `.black.opacity(0.4)`）的圆角底板上，圆角大小是
+`captionCornerRadius`（默认 8）；要旧版“文字直接压在画面上”的效果把颜色设为 `.clear`：
+
+```swift
+session.canvasStyle.captionBackgroundColor = .clear
+session.canvasStyle.mutedMicrophoneIcon = Image("mic-off")
+session.canvasStyle.unmutedMicrophoneIcon = Image("mic-on")
+session.canvasStyle.captionCornerRadius = 4
+```
 `canvas(for:)` 供“晚订阅”的场景（比如视图重建后按 id 找回），本端用 `localCanvas()`。
 
 底层 `ParticipantCanvasContent(participant:isLocal:style:frames:)` 是不依赖会话的纯渲染，
@@ -1087,6 +1102,19 @@ ObjC 侧的自由布局画布：`jitsiDidJoinRemoteCanvas:participantID:displayN
 `canvasAvatarSize` / `canvasShowsSpeakingHighlight` 仍然可用，是 `defaultCanvasStyle` 的快捷方式。
 说话提示在 Swift 侧对应 `ParticipantCanvasStyle.speakingHighlight`（`.ring` / `.none`），一个开关
 同时管描边和脉冲：`.none` 时该画布在有人说话时完全静止。
+
+说明行的图标与底板同样可配：`mutedMicrophoneSymbol` / `unmutedMicrophoneSymbol` 换 SF Symbol
+（空串表示不画），`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 换 `UIImage`（设置后优先于符号，
+一般是宿主自己的 `[UIImage imageNamed:]` 资源）；非静音时电平条优先，关掉 `showsAudioLevel`
+才显示非静音图标。整行（举手、麦克风徽标、名称）的背景是 `captionBackgroundColor`
+（`UIColor`，默认黑 40% 透明），圆角是 `captionCornerRadius`（默认 8），设成透明色即回到旧样式。
+
+```objc
+sdk.defaultCanvasStyle.mutedMicrophoneIcon = [UIImage imageNamed:@"mic_off"];
+sdk.defaultCanvasStyle.unmutedMicrophoneSymbol = @"mic.fill";
+sdk.defaultCanvasStyle.captionBackgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+sdk.defaultCanvasStyle.captionCornerRadius = 6;
+```
 
 媒体与主持人动作：`jitsiRemoteParticipant:didChangeMicrophoneMuted:` /
 `…didChangeCameraMuted:` 逐人精确上报。每个远端第一次被本机看到时（含本机入会时已在房间里的所有人）

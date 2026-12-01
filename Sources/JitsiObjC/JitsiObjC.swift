@@ -156,8 +156,25 @@ public final class JitsiCanvasStyle: NSObject {
     public var avatarPosition: String = "center" { didSet { notifyChange() } }
     /// Where the caption row (microphone meter + name) sits.
     public var namePosition: String = "bottomLeading" { didSet { notifyChange() } }
-    /// Name text size, in points.
+    /// Name text size, in points. The microphone glyphs scale with it (`nameFontSize + 4`).
     public var nameFontSize: CGFloat = 13 { didSet { notifyChange() } }
+    /// SF Symbol drawn while muted; empty string draws nothing. Ignored when
+    /// `mutedMicrophoneIcon` is set.
+    public var mutedMicrophoneSymbol: String = "mic.slash.fill" { didSet { notifyChange() } }
+    /// SF Symbol drawn while the microphone is open and `showsAudioLevel` is off; empty
+    /// string draws nothing. Ignored when `unmutedMicrophoneIcon` is set.
+    public var unmutedMicrophoneSymbol: String = "mic.fill" { didSet { notifyChange() } }
+    /// Custom image replacing `mutedMicrophoneSymbol`. Drawn scaled into the caption's box.
+    public var mutedMicrophoneIcon: UIImage? { didSet { notifyChange() } }
+    /// Custom image replacing `unmutedMicrophoneSymbol`.
+    public var unmutedMicrophoneIcon: UIImage? { didSet { notifyChange() } }
+    /// Backing plate behind the caption row (microphone badge + name + raised hand).
+    /// Clear keeps the row on the bare video.
+    public var captionBackgroundColor: UIColor = UIColor.black.withAlphaComponent(0.4) {
+        didSet { notifyChange() }
+    }
+    /// Corner radius of that plate, in points.
+    public var captionCornerRadius: CGFloat = 8 { didSet { notifyChange() } }
 
     fileprivate var onChange: (() -> Void)?
 
@@ -3666,8 +3683,19 @@ private extension JitsiCanvasStyle {
             namePlacement: CanvasOverlayPlacement(rawValue: namePosition) ?? .bottomLeading,
             nameFontSize: nameFontSize,
             showsAvatar: showsAvatar,
-            showsAudioLevel: showsAudioLevel
+            showsAudioLevel: showsAudioLevel,
+            mutedMicrophoneIcon: mutedMicrophoneIcon.map { Image(uiImage: $0) }
+                ?? symbolImage(mutedMicrophoneSymbol),
+            unmutedMicrophoneIcon: unmutedMicrophoneIcon.map { Image(uiImage: $0) }
+                ?? symbolImage(unmutedMicrophoneSymbol),
+            captionBackgroundColor: Color(uiColor: captionBackgroundColor),
+            captionCornerRadius: captionCornerRadius
         )
+    }
+
+    /// An empty name means "draw nothing", not "draw an empty symbol".
+    private func symbolImage(_ name: String) -> Image? {
+        name.isEmpty ? nil : Image(systemName: name)
     }
 }
 

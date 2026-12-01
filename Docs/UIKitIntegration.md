@@ -280,6 +280,13 @@ sdk.defaultCanvasStyle.avatarPosition = @"center";
 sdk.defaultCanvasStyle.namePosition = @"bottomLeading";
 sdk.defaultCanvasStyle.nameFontSize = 13;
 
+// 说明行：图标可换（SF Symbol 或自己的 UIImage 资源），整行有可配的圆角底板
+sdk.defaultCanvasStyle.mutedMicrophoneSymbol = @"mic.slash.fill";
+sdk.defaultCanvasStyle.unmutedMicrophoneSymbol = @"mic.fill";
+sdk.defaultCanvasStyle.mutedMicrophoneIcon = [UIImage imageNamed:@"mic_off"];   // 优先于符号
+sdk.defaultCanvasStyle.captionBackgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+sdk.defaultCanvasStyle.captionCornerRadius = 6;
+
 // 只改本机自拍；远端继续走默认样式
 JitsiCanvasStyle *local = [JitsiCanvasStyle defaultStyle];
 local.avatarPosition = @"topLeading";
@@ -297,6 +304,12 @@ local.nameFontSize = 16;
 `namePosition` / `nameFontSize` 控制底部说明行（举手、麦克风电平 + 名称）的位置与字号。
 旧的 `canvasCornerRadius` / `canvasFillMode` / `canvasShowsName` / `canvasShowsConnectionBadge` /
 `canvasAvatarSize` 仍可用，是 `defaultCanvasStyle` 对应字段的快捷方式。
+
+说明行的图标与底板：`mutedMicrophoneSymbol` / `unmutedMicrophoneSymbol` 换 SF Symbol（空串不画），
+`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 换 `UIImage`（设置后优先于符号）；图标按
+`nameFontSize + 4` 缩放。非静音且开着 `showsAudioLevel` 时电平条占那个位置，关掉才显示非静音图标。
+整行背景是 `captionBackgroundColor`（默认黑 40%），圆角是 `captionCornerRadius`（默认 8）；
+设成 `[UIColor clearColor]` 即回到旧版“文字直接压在画面上”。
 
 ### 5.3 16:9 自适应画廊（实例）
 

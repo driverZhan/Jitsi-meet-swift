@@ -338,6 +338,8 @@ typedef SWIFT_ENUM(NSInteger, JitsiCanvasFillMode, closed) {
   JitsiCanvasFillModeFit = 1,
 };
 
+@class UIImage;
+@class UIColor;
 /// Canvas appearance for the ObjC façade.
 /// Each canvas starts from <code>JitsiSDK.defaultCanvasStyle</code>; override one participant with
 /// <code>JitsiSDK.setCanvasStyle(_:forParticipant:)</code> (use <code>"local"</code> for the self-view). Changes are
@@ -368,8 +370,23 @@ SWIFT_CLASS("_TtC6LJMeet16JitsiCanvasStyle")
 @property (nonatomic, copy) NSString * _Nonnull avatarPosition;
 /// Where the caption row (microphone meter + name) sits.
 @property (nonatomic, copy) NSString * _Nonnull namePosition;
-/// Name text size, in points.
+/// Name text size, in points. The microphone glyphs scale with it (<code>nameFontSize + 4</code>).
 @property (nonatomic) CGFloat nameFontSize;
+/// SF Symbol drawn while muted; empty string draws nothing. Ignored when
+/// <code>mutedMicrophoneIcon</code> is set.
+@property (nonatomic, copy) NSString * _Nonnull mutedMicrophoneSymbol;
+/// SF Symbol drawn while the microphone is open and <code>showsAudioLevel</code> is off; empty
+/// string draws nothing. Ignored when <code>unmutedMicrophoneIcon</code> is set.
+@property (nonatomic, copy) NSString * _Nonnull unmutedMicrophoneSymbol;
+/// Custom image replacing <code>mutedMicrophoneSymbol</code>. Drawn scaled into the caption’s box.
+@property (nonatomic, strong) UIImage * _Nullable mutedMicrophoneIcon;
+/// Custom image replacing <code>unmutedMicrophoneSymbol</code>.
+@property (nonatomic, strong) UIImage * _Nullable unmutedMicrophoneIcon;
+/// Backing plate behind the caption row (microphone badge + name + raised hand).
+/// Clear keeps the row on the bare video.
+@property (nonatomic, strong) UIColor * _Nonnull captionBackgroundColor;
+/// Corner radius of that plate, in points.
+@property (nonatomic) CGFloat captionCornerRadius;
 - (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;
 /// A style carrying the documented defaults.
 + (JitsiCanvasStyle * _Nonnull)defaultStyle SWIFT_WARN_UNUSED_RESULT;
@@ -422,7 +439,6 @@ SWIFT_CLASS("_TtC6LJMeet18JitsiMeetingTiming")
 @protocol JitsiSDKDelegate;
 @class UIView;
 @class NSError;
-@class UIImage;
 @class NSURL;
 /// Objective-C entry point.
 /// This type is <code>@objc</code>, so the packaged framework ships a generated
