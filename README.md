@@ -632,6 +632,10 @@ swift build --triple arm64-apple-ios15.0 --sdk "$(xcrun --sdk iphoneos --show-sd
 # 5) 单元测试跑在模拟器上
 xcrun simctl boot <simulator-udid>
 xcodebuild test -scheme JitsiMeetSDK-Package -destination 'platform=iOS Simulator,id=<simulator-udid>'
+
+# 6) 交付物：单 module 的 xcframework，以及叠在它上面的二进制 SPM 包
+./Scripts/build-xcframework.sh
+./Scripts/build-spm-release.sh          # 需先有 dist/；顺便改写 spm/Package.swift 的 URL/checksum
 ```
 
 测试要跑在模拟器进程里，只能交给 `xcodebuild`；而 `xcodebuild` 会把仓库根目录里现成的 `.xcodeproj`
@@ -939,29 +943,39 @@ engine 入会。
 
 `swift build` 只能证明编译，采集方向、渲染、音频会话和旋转都只能在真机确认。
 `./Scripts/build-xcframework.sh` 把 8 个源码 module **摊平成一个 Swift module**，产出**单个**
-`dist/JitsiMeetSDK.xcframework`；WebRTC 不再打包进去，由集成方通过 SPM binary target /
+`dist/LJMeet.xcframework`；WebRTC 不再打包进去，由集成方通过 SPM binary target /
 CocoaPods pod 提供（`Frameworks/WebRTC.xcframework` 就是仓库里用来开发和验证的那一份）。
 
 ```bash
 ./Scripts/build-xcframework.sh          # dist/: 1 个 xcframework + JS bundle + INTEGRATION.txt
+./Scripts/build-spm-release.sh          # spm/: 把上面的产物打成二进制 SPM 包（URL/checksum 一并改写）
 open Demo/JitsiDemo.xcodeproj           # 无 SwiftPM 依赖，Signing & Capabilities 里选 Team 后 Run
 ```
 
 | 产物 | 说明 |
 | --- | --- |
-| `JitsiMeetSDK.xcframework` | **唯一**的 SDK 产物；静态 framework，`ios-arm64` + `ios-arm64-simulator` 两个 slice，`Headers/` 里有 Swift 与 ObjC 两套头 |
-| `JitsiMeetSDK_JitsiMeetSDK.bundle` | lib-jitsi-meet 产物 + 7 个 shim，必须额外拷进 app 的 Resources |
+| `LJMeet.xcframework` | **唯一**的 SDK 产物；静态 framework，`ios-arm64` + `ios-arm64-simulator` 两个 slice，`Headers/` 里有 Swift 与 ObjC 两套头 |
+| `LJMeet_LJMeet.bundle` | lib-jitsi-meet 产物 + 7 个 shim；CocoaPods / 手工集成时拷进 app 的 Resources（SPM 两种接法自动带入） |
 | `INTEGRATION.txt` | 集成方要照着做的链接 / Embed / App Group 清单 |
 | `WebRTC-LICENSE.txt` | 编译时所用 WebRTC 的来源与 BSD-3 许可证正文（二进制分发必须保留） |
 
-包内的 module 名、bundle 名都叫 `JitsiMeetSDK`，所以：
+三种接法，对外 module 名都是 `LJMeet`（源码包是 `JitsiMeetSDK`，见下表第一行）：
+
+| 接法 | 依赖声明 | JS 资源 |
+| --- | --- | --- |
+| 源码 SPM（仓库根 `Package.swift`） | `.package(url: "https://github.com/driverZhan/Jitsi-meet-swift", from: "1.0.9")` + `.product(name: "JitsiMeetSDK", package: "Jitsi-meet-swift")` | SwiftPM 打进 `JitsiMeetSDK_JitsiJSRuntime.bundle`，自动随 app 拷贝 |
+| 二进制 SPM（`spm/`） | 把 `spm/` 作为独立仓库（或独立 branch）打 tag 发布（SwiftPM 不能指定子目录），宿主 `.package(url: "<spm-repo>", from: "1.0.9")` + `.product(name: "LJMeet", package: "<spm-repo>")` | `LJMeet_LJMeetResources.bundle`（`spm/Package.swift` 的 `LJMeetResources` target） |
+| CocoaPods / 手工 | `pod 'LJMeet'`，或把 `dist/LJMeet.xcframework` 拖进工程（Do Not Embed） | `dist/LJMeet_LJMeet.bundle` 加进 Copy Bundle Resources |
+
+运行时由 `JitsiResourceBundle`（`Sources/JitsiJSRuntime/ResourceBundleLocator.swift`）在 app 与测试
+bundle 里按这三个名字依次探测，所以同一份二进制能同时服务这三种装法。
 
 ```swift
-import JitsiMeetSDK           // 已 @_exported 所有上层 module，无需再 import JitsiCore
+import LJMeet                 // 二进制框架；已 @_exported 所有分层，无需再 import JitsiCore
 ```
 
 ```objectivec
-#import <JitsiMeetSDK/JitsiMeetSDK.h>
+#import <LJMeet/LJMeet-Swift.h>
 
 JitsiSDK.shared.delegate = self;
 [JitsiSDK.shared bootstrapWithConferenceHost:@"tmeeting.maesgroup.com:8443"
@@ -1112,16 +1126,19 @@ AV moderation 开关，属于权威信号。
 三条硬约束，缺任何一条都是运行期才炸：
 
 1. **静态链接**：集成方只 embed WebRTC 一个 dylib，SDK 自己的代码链进主二进制，真机签名只剩一步。
-   为了让 `import JitsiMeetSDK` 能一次解析全部分层，脚本把源码复制到一个临时 SwiftPM 包、
+   为了让 `import LJMeet` 能一次解析全部分层，脚本把源码复制到一个临时 SwiftPM 包、
    sed 掉跨 module 的 import，再编译成一个 module。早先“7 个 framework 各自带 swiftmodule”
    的方案不可行：swiftmodule 里的依赖存的是绝对路径，换台机器就报
    `missing required module 'JitsiCore'`。
-2. **JS bundle 要进 app**：静态库不能自带资源，`Bundle.module` 只在 `Bundle.main.resourceURL`、
-   `Bundle(for:).resourceURL`、`Bundle.main.bundleURL` 三处找 `JitsiMeetSDK_JitsiMeetSDK.bundle`，
-   找不到就 `fatalError`。把 `dist/` 里那个 bundle 拖进 Copy Bundle Resources 即可。
-3. **只有 WebRTC 走 Embed & Sign**：静态的 `JitsiMeetSDK.xcframework` 放
+2. **JS bundle 要进 app**：静态库不能自带资源。`JitsiResourceBundle` 会在 `Bundle.main` 与测试
+   bundle 的资源目录（含其父目录）里找 `LJMeet_LJMeet.bundle`（CocoaPods / 手工）、
+   `LJMeet_LJMeetResources.bundle`（二进制 SPM）或 `JitsiMeetSDK_JitsiJSRuntime.bundle`（源码包），
+   都没有就抛 `jsRuntimeUnavailable`。CocoaPods / 手工集成要把 `dist/` 里那个 bundle 拖进
+   Copy Bundle Resources；两种 SPM 接法由 SwiftPM 自动随 app 拷贝，无需手工步骤。
+3. **只有 WebRTC 走 Embed & Sign**：静态的 `LJMeet.xcframework` 放
    "Frameworks, Libraries and Embedded Content" 时选 **Do Not Embed**；WebRTC 才需要
-   `PBXCopyFilesBuildPhase`（`dstSubfolderSpec = 10`）与 CodeSignOnCopy。
+   `PBXCopyFilesBuildPhase`（`dstSubfolderSpec = 10`）与 CodeSignOnCopy。二进制 SPM 包里
+   `WebRTC` 是独立的 binary target，SwiftPM 自动 embed 并签名。
 
 屏幕共享还需要宿主工程的两件事（缺了也能编译，只是共享轨道没有帧）：
 
@@ -1167,7 +1184,7 @@ xcrun devicectl device install app --device <UDID> \
 要把 Xcode Run 修回来，依次试：解锁手机并保持亮屏 → 重新插拔 USB / 重新信任 → Xcode 的
 Window → Devices and Simulators 等 “Preparing” 结束 → 重启 iPhone 和 Mac。
 
-`dist/JitsiMeetSDK.xcframework` 不含系统来电界面或 VoIP 推送符号，也不依赖任何系统电话 UI，
+`dist/LJMeet.xcframework` 不含系统来电界面或 VoIP 推送符号，也不依赖任何系统电话 UI，
 可直接用于大陆发行；Region 选择不再改变来电呈现（所有 region 都是通知 + 浮层，见第 9 节）。
 
 
@@ -1262,9 +1279,11 @@ Window → Devices and Simulators 等 “Preparing” 结束 → 重启 iPhone �
   命令行参数被覆盖。脚本先看指定路径，找不到再按 sdk 名去 intermediates 里捞。
   `JitsiMeetSDK.h`（伞头）必须先 `#import <UIKit/UIKit.h>`：生成的头里有 `UIView` 子类
   （`PixelUIView`），只 import Foundation 会让 ObjC 集成方编译失败。
-* **资源 bundle 名是 `包名_目标名`**：SwiftPM 生成的访问器找的是
-  `JitsiMeetSDK_JitsiMeetSDK.bundle`（不是分层时的 `JitsiMeetSDK_JitsiJSRuntime.bundle`）。
-  改临时包的 package/target 名就必须同步改脚本和集成说明。
+* **资源 bundle 名是 `包名_目标名`**：`build-xcframework.sh` 用的临时包是 `LJMeet`/`LJMeet`，
+  产物叫 `LJMeet_LJMeet.bundle`；源码包是 `JitsiMeetSDK_JitsiJSRuntime.bundle`；二进制 SPM 包是
+  `LJMeet_LJMeetResources.bundle`。三者都写进了 `JitsiResourceBundle` 的候选表，所以**改临时包的
+  package/target 名、或改 `spm/Package.swift` 的资源 target 名，必须同步改那张表**，否则运行时
+  会以 `jsRuntimeUnavailable` 失败。
 * **远端轨道和参会者是两条上报通道**：lib 只发 `TRACK_ADDED`，不会把轨道挂到
   `participant.getTracks()` 上，所以参与者快照里永远没有 tracks。`JitsiConference` 现在把
   `remoteTrackAdded`/`remoteTrackRemoved`/`trackMuteChanged` 同步进

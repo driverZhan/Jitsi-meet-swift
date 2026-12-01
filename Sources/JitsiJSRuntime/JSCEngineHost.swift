@@ -199,10 +199,11 @@ public final class JSCEngineHost: @unchecked Sendable {
     /// numbering in the names is the dependency order (native -> dom -> network ->
     /// webrtc -> globals -> facade -> generated lib-jitsi-meet bundle).
     private func loadScripts(in context: JSContext) throws {
-        let folderURL = Bundle.module.url(forResource: "js", withExtension: nil)
-            ?? Bundle.module.resourceURL?.appendingPathComponent("js")
-        guard let folderURL else {
-            throw JitsiError.jsRuntimeUnavailable("js resources missing from the bundle")
+        guard let folderURL = JitsiResourceBundle.jsFolder() else {
+            throw JitsiError.jsRuntimeUnavailable(
+                "js resources missing from the bundle (expected LJMeet_LJMeet.bundle, "
+                + "LJMeet_LJMeetResources.bundle or JitsiMeetSDK_JitsiJSRuntime.bundle)"
+            )
         }
         let scripts = ((try? FileManager.default.contentsOfDirectory(atPath: folderURL.path)) ?? [])
             .filter { $0.hasSuffix(".js") }

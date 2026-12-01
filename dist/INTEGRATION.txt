@@ -4,7 +4,7 @@ LJMeet — single static xcframework
 Contents
 --------
   LJMeet.xcframework         one static framework (device arm64 + universal arm64/x86_64 simulator)
-  LJMeet_LJMeet.bundle       JS runtime resources; add to Copy Bundle Resources
+  LJMeet_LJMeet.bundle       JS runtime resources; Copy Bundle Resources for pod/manual integration
   WebRTC-LICENSE.txt         provenance of the WebRTC build this was compiled against
 
 WebRTC is NOT inside the framework. Link the same build described in WebRTC-LICENSE.txt
@@ -22,16 +22,37 @@ CocoaPods (binary pod)
   end
 
   LJMeet.podspec vendors this xcframework and ships the JS bundle via s.resources —
-  the compiled SwiftPM Bundle.module accessor looks LJMeet_LJMeet.bundle up by name in
-  the app root, so no shim is needed. LJMeet is static (linked, never embedded); the
-  JitsiWebRTC dependency provides the WebRTC dynamic framework, which CocoaPods embeds
-  and signs automatically. NOTE: trunk JitsiWebRTC (155.0.1) declares ios 14.0, below
-  Xcode 27's 15.0 deployment floor — hosts on current toolchains need a post_install
-  bump or a spec that declares 15.0. Bump the podspec version after every rebuild.
+  the SDK probes the app root for LJMeet_LJMeet.bundle by name, so no shim is needed.
+  LJMeet is static (linked, never embedded); the JitsiWebRTC dependency provides the
+  WebRTC dynamic framework, which CocoaPods embeds and signs automatically. NOTE: trunk
+  JitsiWebRTC (155.0.1) declares ios 14.0, below Xcode 27's 15.0 deployment floor — hosts
+  on current toolchains need a post_install bump or a spec that declares 15.0. Bump the
+  podspec version after every rebuild.
 
 Lint the podspec (from the repo root)
 -------------------------------------
   pod lib lint LJMeet.podspec --allow-warnings
+
+Swift Package Manager (binary package)
+--------------------------------------
+  // Package.swift of the host app; <spm-repo> is wherever spm/ is published:
+  .package(url: "https://github.com/<owner>/<spm-repo>", from: "1.0.9"),
+  .target(name: "YourApp", dependencies: [.product(name: "LJMeet", package: "<spm-repo>")]),
+
+  // then in Swift:
+  import LJMeet
+
+  `spm/` in this repository is that package: one binary target for LJMeet.xcframework.zip
+  (attached to the release tag of this repository), one for the WebRTC build above
+  (fetched from Jitsi's official release, embedded and signed by SwiftPM), and a resource
+  target that ships the JS bundle as LJMeet_LJMeetResources.bundle. Nothing to add by
+  hand — no framework in "Embedded Content", no resource in Copy Bundle Resources.
+
+  SwiftPM has no "package in a subdirectory", so publish spm/ as its own repository (or a
+  dedicated branch) and tag it with the same version as the release that carries
+  LJMeet.xcframework.zip. After every rebuild run:
+
+    ./Scripts/build-xcframework.sh && ./Scripts/build-spm-release.sh
 
 Swift
 -----
@@ -50,8 +71,8 @@ Objective-C
   #import <LJMeet/LJMeet-Swift.h>
   // JitsiSDK.shared, settable JitsiSDKDelegate, completion blocks on the main queue.
 
-Build settings
---------------
+Build settings (framework / manual integration only)
+----------------------------------------------------
   * Add the xcframework under "Frameworks, Libraries and Embedded Content" (Do Not Embed;
     it is static). Embedding the WebRTC framework remains the single signed binary.
   * Add LJMeet_LJMeet.bundle to the app target's Copy Bundle Resources.

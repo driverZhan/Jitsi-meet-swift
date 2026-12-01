@@ -19,7 +19,7 @@ ObjC 宿主通过 `JitsiSDK` 门面接入，Swift UIKit 宿主使用同一套 Ob
 | 最低系统 | iOS 15.0 |
 | 架构 | 真机 `ios-arm64`；模拟器 `ios-arm64-simulator`（Apple Silicon 直接跑） |
 | SDK 形态 | 静态 xcframework，**Do Not Embed** |
-| 资源 | `JitsiMeetSDK_JitsiMeetSDK.bundle`，必须拷进 app 的 Copy Bundle Resources |
+| 资源 | `LJMeet_LJMeet.bundle`（CocoaPods / 手工集成需拷进 app 的 Copy Bundle Resources；SPM 自动） |
 | WebRTC | 外部依赖，CocoaPods `JitsiWebRTC` **124.0.2**（与 SDK 编译时版本一致，不要浮动） |
 | 许可证 | 二进制分发需保留 `dist/WebRTC-LICENSE.txt` |
 | 无 WKWebView | JS 跑在 JavaScriptCore，渲染是原生 `AVSampleBufferDisplayLayer` |
@@ -31,7 +31,7 @@ ObjC 宿主通过 `JitsiSDK` 门面接入，Swift UIKit 宿主使用同一套 Ob
 
 ### 2.1 加入 SDK
 
-把 `dist/JitsiMeetSDK.xcframework` 拖进 target 的
+把 `dist/LJMeet.xcframework` 拖进 target 的
 “Frameworks, Libraries, and Embedded Content”，选择 **Do Not Embed**。
 `WebRTC` 才是唯一需要 Embed & Sign 的动态框架。
 
@@ -56,8 +56,10 @@ end
 
 ### 2.2 拷贝 JS 运行时 bundle
 
-静态库不能携带资源。把 `dist/JitsiMeetSDK_JitsiMeetSDK.bundle` 加到 target 的
-**Copy Bundle Resources**。缺失时 SDK 启动即 `fatalError`（找不到 bundle 不会降级）。
+静态库不能携带资源。把 `dist/LJMeet_LJMeet.bundle` 加到 target 的
+**Copy Bundle Resources**。缺失时 SDK 在首次创建引擎时抛 `jsRuntimeUnavailable`
+（不会降级，也不会落到别的资源）。走 SPM（源码包或 `spm/` 二进制包）时由 SwiftPM 自动
+把对应 bundle 拷进 app，无需这一步。
 
 ### 2.3 链接的系统框架
 
@@ -669,7 +671,7 @@ bootstrap ──> connect ──> preparePreview ──> joinPreparedRoom ──
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | 启动停在 `main` 的 `EXC_BREAKPOINT` | 未采用 UIScene 生命周期；补 `UIApplicationSceneManifest` + `SceneDelegate` |
-| 启动 `fatalError`，提示找不到 bundle | `JitsiMeetSDK_JitsiMeetSDK.bundle` 未加入 Copy Bundle Resources |
+| `jsRuntimeUnavailable`，提示找不到 js 资源 | `LJMeet_LJMeet.bundle` 未加入 Copy Bundle Resources（SPM 集成不应出现） |
 | 链接报 `swiftCompatibility56` | 纯 ObjC target；设 `ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES` 并加一个空 `.swift` |
 | `connect failed` | 检查 scheme（`wss`/`https`）、端口、匿名登录域；自建部署通常要求 `hosts.domain` / `hosts.muc` 与 `config.js` 一致 |
 | `requiresPassword` | 用 `joinPreparedRoomWithPassword:` 补密码，不要重连 |
