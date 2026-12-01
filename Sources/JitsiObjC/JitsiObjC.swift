@@ -2686,13 +2686,50 @@ public final class JitsiSDK: NSObject {
             localStatsObserver?(raw.bridgedDictionary)
             publishState()
         case .remoteTrackAdded, .remoteTrackRemoved,
-             .trackMuteChanged, .participantMuted, .participantJoined,
+             .participantJoined,
              .participantDisplayNameChanged, .participantAvatarChanged, .participantEmailChanged,
              .participantRoleChanged, .participantPropertyChanged, .raisedHandChanged,
              .dominantSpeakerChanged, .conferencePropertiesChanged, .lobbyUserJoined,
              .lobbyUserUpdated, .lobbyUserLeft, .avModerationApproved,
              .avModerationRejected, .avModerationParticipantApproved,
              .avModerationParticipantRejected, .breakoutRoomsUpdated:
+            publishState()
+        case .participantMuted(let id, let mediaType, let muted):
+            if mediaType == .video && muted {
+                // Same as the track-level event: a definite camera-off must not inherit the
+                // share-teardown hold window, which otherwise freezes the tile for 30 s.
+                shareStoppedAt[id] = nil
+                holdSince[id] = nil
+            }
+            publishState()
+        case .trackMuteChanged(let snapshot):
+            if conference?.localTracks[snapshot.id] != nil {
+                switch snapshot.mediaType {
+                case .audio: isAudioMuted = snapshot.muted
+                case .video where snapshot.videoType != .desktop: isVideoMuted = snapshot.muted
+                default: break
+                }
+                refreshLocalCanvas()
+            } else if snapshot.mediaType == .video
+                        && snapshot.videoType != .desktop
+                        && snapshot.muted,
+                      let owner = conference?.remoteTracks[snapshot.id]?.owner {
+                // An explicit camera-off keeps the track and just mutes it, unlike a share
+                // teardown which drops the tracks. Retire the post-share hold window so the
+                // camera canvas falls to the avatar at once instead of freezing for 30 s.
+                shareStoppedAt[owner] = nil
+                holdSince[owner] = nil
+            }
+            publishState()
+        case .localMutedByFocus(let mediaType, let isScreenShare, _):
+            switch mediaType {
+            case .audio: isAudioMuted = true
+            case .video where isScreenShare: setScreenSharing(false)
+            case .video: isVideoMuted = true
+            }
+            // The lib has already muted the track; refresh here too, in case this notice
+            // reaches the facade before the matching track event.
+            refreshLocalCanvas()
             publishState()
         case .avModerationChanged(let enabled, let mediaType, let actor):
             if let mediaType {
@@ -2797,11 +2834,14 @@ public final class JitsiSDK: NSObject {
         }
         let video = localVideoTrack
         let level = participantAudioLevels["local"] ?? 0
+        // A host's "mute everyone" flips the live track, not our own `setVideoMuted:` flag.
+        // Binding that still-live track id painted a black self-view instead of the avatar.
+        let cameraOff = isVideoMuted || (video?.snapshot.muted ?? true)
         let row = CanvasParticipant(
             id: "local",
             displayName: lastJoin?.options.userInfo.displayName ?? "",
             avatarURL: lastJoin?.options.userInfo.avatarURL,
-            videoTrackID: isVideoMuted ? nil : video?.id,
+            videoTrackID: cameraOff ? nil : video?.id,
             audioMuted: isAudioMuted,
             audioLevel: level,
             isSpeaking: !isAudioMuted && level >= Self.speakingThreshold,
@@ -3166,14 +3206,22 @@ public final class JitsiSDK: NSObject {
     }
 
     /// True while a canvas should keep its last frame instead of falling back to the avatar:
-    /// it was showing a desktop share, or that participant just stopped sharing and the far
-    /// end is still re-acquiring its camera. A camera switched off by itself fails both, so
-    /// the avatar shows at once — including the merged-mode case where the camera was already
-    /// off while the share owned the canvas.
+    /// it is showing a desktop share (merged mode), or that participant just stopped sharing
+    /// and the far end is still re-acquiring its camera (split mode). A definite camera-off
+    /// clears `shareStoppedAt`/`holdSince` in the mute handlers, so the avatar shows at once
+    /// instead of freezing until the hold limit — including the merged-mode case where the
+    /// camera was already off while the share owned the canvas.
     private func shouldHoldLastFrame(_ participantID: String) -> Bool {
         if cameraMutedDuringShare[participantID] == true { return false }
         if lastCanvasTrackKind[participantID] == .desktop { return true }
-        guard let stopped = shareStoppedAt[participantID] else { return false }
+        // In merged mode the share itself occupied this canvas: `lastCanvasTrackKind` above
+        // already covers the handover. Once the camera is back on screen, a later camera-off
+        // is a plain mute and must fall to the avatar, even if the share stopped moments ago.
+        // The time-based fallback is only for split mode, where the camera canvas never
+        // carried the share and cannot tell a handover from a plain mute that way.
+        guard !mergesRemoteScreenShareWithCamera,
+              let stopped = shareStoppedAt[participantID]
+        else { return false }
         return Date().timeIntervalSince(stopped) < Self.videoHoldLimit
     }
 
