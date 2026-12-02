@@ -48,6 +48,10 @@ public struct ParticipantCanvasStyle: Sendable {
     public var showsAvatar: Bool
     /// Where the avatar sits while the camera is off.
     public var avatarPlacement: CanvasOverlayPlacement
+    /// Master switch for the whole caption row (raised hand, microphone badge, name and the
+    /// backing plate). Off removes all of it; the connection-quality badge and speaking cues
+    /// are unaffected.
+    public var showsCaption: Bool
     public var showsName: Bool
     /// Where the caption row (microphone meter + name) sits.
     public var namePlacement: CanvasOverlayPlacement
@@ -84,6 +88,7 @@ public struct ParticipantCanvasStyle: Sendable {
         videoFillMode: VideoFillMode = .fill,
         cornerRadius: CGFloat = 12,
         avatarSize: CGFloat = 64,
+        showsCaption: Bool = true,
         showsName: Bool = true,
         showsMicrophoneBadge: Bool = true,
         showsConnectionBadge: Bool = true,
@@ -106,6 +111,7 @@ public struct ParticipantCanvasStyle: Sendable {
         self.avatarSize = avatarSize
         self.showsAvatar = showsAvatar
         self.avatarPlacement = avatarPlacement
+        self.showsCaption = showsCaption
         self.showsName = showsName
         self.namePlacement = namePlacement
         self.nameFontSize = nameFontSize
@@ -292,7 +298,9 @@ public struct ParticipantCanvasContent: View {
             }
         }
         .overlay {
-            caption(row)
+            if style.showsCaption {
+                caption(row)
+            }
         }
         .overlay(alignment: .bottomTrailing) {
             if showsSpeakingHighlight(row) {

@@ -175,6 +175,9 @@ public final class JitsiCanvasStyle: NSObject {
     public var cornerRadius: CGFloat = 12 { didSet { notifyChange() } }
     /// `.fill` crops to cover, `.fit` letterboxes the whole frame.
     public var fillMode: JitsiCanvasFillMode = .fill { didSet { notifyChange() } }
+    /// Master switch for the whole caption row: raised hand, microphone badge, name and the
+    /// backing plate. Off removes all of it; the quality bars and speaking cues stay.
+    public var showsCaption: Bool = true { didSet { notifyChange() } }
     public var showsName: Bool = true { didSet { notifyChange() } }
     /// The avatar drawn while the camera is off (or before the first frame).
     public var showsAvatar: Bool = true { didSet { notifyChange() } }
@@ -357,6 +360,10 @@ public final class JitsiSDK: NSObject {
     public var canvasFillMode: JitsiCanvasFillMode {
         get { defaultCanvasStyle.fillMode }
         set { defaultCanvasStyle.fillMode = newValue }
+    }
+    public var canvasShowsCaption: Bool {
+        get { defaultCanvasStyle.showsCaption }
+        set { defaultCanvasStyle.showsCaption = newValue }
     }
     public var canvasShowsName: Bool {
         get { defaultCanvasStyle.showsName }
@@ -3733,6 +3740,7 @@ private extension JitsiCanvasStyle {
             videoFillMode: fillMode.core,
             cornerRadius: cornerRadius,
             avatarSize: avatarSize,
+            showsCaption: showsCaption,
             showsName: showsName,
             showsMicrophoneBadge: showsMicrophoneBadge,
             showsConnectionBadge: showsConnectionBadge,

@@ -272,6 +272,7 @@ JitsiSDK *sdk = JitsiSDK.shared;
 // 默认样式：所有画布
 sdk.defaultCanvasStyle.cornerRadius = 10;
 sdk.defaultCanvasStyle.fillMode = JitsiCanvasFillModeFit;  // Fill 裁切铺满；Fit 整帧可见并留黑边
+sdk.defaultCanvasStyle.showsCaption = YES;     // NO：整条说明行（含底板）都不画
 sdk.defaultCanvasStyle.showsName = YES;
 sdk.defaultCanvasStyle.showsMicrophoneBadge = YES;
 sdk.defaultCanvasStyle.showsConnectionBadge = YES;
@@ -306,8 +307,10 @@ local.nameFontSize = 16;
 设置；取值 `JitsiCanvasOverlayPositionCenter` / `TopLeading` / `TopTrailing` / `BottomLeading` /
 `BottomTrailing`。旧的 `avatarPosition` / `namePosition` 字符串属性保留为别名，未知字符串忽略。
 `avatarPlacement` / `avatarSize` 控制摄像头关闭时的头像位置与直径；`namePlacement` /
-`nameFontSize` 控制底部说明行（举手、麦克风电平 + 名称）的位置与字号。
-旧的 `canvasCornerRadius` / `canvasFillMode` / `canvasShowsName` / `canvasShowsConnectionBadge` /
+`nameFontSize` 控制底部说明行（举手、麦克风电平 + 名称）的位置与字号。`showsCaption = NO`
+一次关掉整条说明行（含举手图标与底板），质量条和说话提示不受影响；`canvasShowsCaption`
+是 `defaultCanvasStyle.showsCaption` 的快捷方式。旧的
+`canvasCornerRadius` / `canvasFillMode` / `canvasShowsName` / `canvasShowsConnectionBadge` /
 `canvasAvatarSize` 仍可用，是 `defaultCanvasStyle` 对应字段的快捷方式。
 
 说明行的图标与底板：`mutedMicrophoneSymbol` / `unmutedMicrophoneSymbol` 换 SF Symbol（空串不画），

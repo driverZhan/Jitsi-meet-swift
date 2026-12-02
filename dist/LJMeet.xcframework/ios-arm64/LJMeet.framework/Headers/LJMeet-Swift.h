@@ -362,6 +362,9 @@ SWIFT_CLASS("_TtC6LJMeet16JitsiCanvasStyle")
 @property (nonatomic) CGFloat cornerRadius;
 /// <code>.fill</code> crops to cover, <code>.fit</code> letterboxes the whole frame.
 @property (nonatomic) enum JitsiCanvasFillMode fillMode;
+/// Master switch for the whole caption row: raised hand, microphone badge, name and the
+/// backing plate. Off removes all of it; the quality bars and speaking cues stay.
+@property (nonatomic) BOOL showsCaption;
 @property (nonatomic) BOOL showsName;
 /// The avatar drawn while the camera is off (or before the first frame).
 @property (nonatomic) BOOL showsAvatar;
@@ -546,6 +549,7 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// Shorthand for <code>defaultCanvasStyle.fillMode</code>: <code>.fill</code> (default) crops to cover,
 /// <code>.fit</code> letterboxes the whole frame.
 @property (nonatomic) enum JitsiCanvasFillMode canvasFillMode;
+@property (nonatomic) BOOL canvasShowsCaption;
 @property (nonatomic) BOOL canvasShowsName;
 @property (nonatomic) BOOL canvasShowsMicrophoneBadge;
 @property (nonatomic) BOOL canvasShowsConnectionBadge;

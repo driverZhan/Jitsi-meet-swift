@@ -288,6 +288,10 @@ canvas?
 `.topLeading` / `.topTrailing` / `.bottomLeading` / `.bottomTrailing`。改名后
 `canvas.displayName` 仍是交付时的名字，实时名字用 `canvas.tile()?.displayName`。
 
+`showsCaption = false` 一次关掉整条说明行（举手图标、麦克风徽标、名称、底板），
+左上角连接质量条与说话描边/脉冲不受影响；也可以只关 `showsName` / `showsMicrophoneBadge`
+保留其余部分。ObjC 侧同理用 `showsCaption` 或 `canvasShowsCaption`。
+
 说明行的外观也整套可换：`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 用任意 `Image`
 （`Image("own-mic")`、`Image(uiImage:)` 都行，传 `nil` 不画图标），默认是 SF Symbol
 `mic.slash.fill` / `mic.fill`；`microphoneBadgeSize`（默认 17）同时决定图标边长与电平条高度，
@@ -1100,6 +1104,7 @@ ObjC 侧的自由布局画布：`jitsiDidJoinRemoteCanvas:participantID:displayN
 `setCanvasStyle:forParticipant:`（`"local"` 表示本机）只覆盖其中一块，传 nil 恢复默认；属性改动
 实时作用到已经显示的画布。字段有 `cornerRadius`、`fillMode`（`JitsiCanvasFillModeFill` 裁切、
 `JitsiCanvasFillModeFit` 留黑边；Swift 侧是 `.fill` / `.fit`）、
+`showsCaption`（总开关，NO 时整条说明行连同底板一起消失；也有 `canvasShowsCaption` 快捷属性）、
 `showsName`（名称）、`showsAvatar`（相机关闭时的头像）、`showsMicrophoneBadge`（静音图标）、
 `showsAudioLevel`（名称左侧随说话跳动的电平条，关掉后名称不再动）、`showsConnectionBadge`
 （左上角网络质量条）、`showsSpeakingHighlight`（说话时右下角的闪动脉冲与绿色描边，默认开）、
