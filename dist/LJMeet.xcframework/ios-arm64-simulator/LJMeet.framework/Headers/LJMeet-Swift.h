@@ -338,13 +338,24 @@ typedef SWIFT_ENUM(NSInteger, JitsiCanvasFillMode, closed) {
   JitsiCanvasFillModeFit = 1,
 };
 
+/// Where an overlay (avatar or caption) sits inside a canvas. Typed replacement for the
+/// string-valued <code>avatarPosition</code> / <code>namePosition</code> properties.
+typedef SWIFT_ENUM(NSInteger, JitsiCanvasOverlayPosition, closed) {
+  JitsiCanvasOverlayPositionCenter = 0,
+  JitsiCanvasOverlayPositionTopLeading = 1,
+  JitsiCanvasOverlayPositionTopTrailing = 2,
+  JitsiCanvasOverlayPositionBottomLeading = 3,
+  JitsiCanvasOverlayPositionBottomTrailing = 4,
+};
+
 @class UIImage;
 @class UIColor;
 /// Canvas appearance for the ObjC façade.
 /// Each canvas starts from <code>JitsiSDK.defaultCanvasStyle</code>; override one participant with
 /// <code>JitsiSDK.setCanvasStyle(_:forParticipant:)</code> (use <code>"local"</code> for the self-view). Changes are
-/// applied live to canvases already on screen. Positions accept <code>"center"</code>, <code>"topLeading"</code>,
-/// <code>"topTrailing"</code>, <code>"bottomLeading"</code> or <code>"bottomTrailing"</code>.
+/// applied live to canvases already on screen. Positions are set with the
+/// <code>JitsiCanvasOverlayPosition</code> enum; the older string-valued <code>avatarPosition</code> /
+/// <code>namePosition</code> properties remain as aliases.
 SWIFT_CLASS("_TtC6LJMeet16JitsiCanvasStyle")
 @interface JitsiCanvasStyle : NSObject
 /// Rounded corners of the tile, in points.
@@ -367,10 +378,15 @@ SWIFT_CLASS("_TtC6LJMeet16JitsiCanvasStyle")
 /// Avatar diameter while the camera is off, in points.
 @property (nonatomic) CGFloat avatarSize;
 /// Where the avatar sits while the camera is off.
-@property (nonatomic, copy) NSString * _Nonnull avatarPosition;
+@property (nonatomic) enum JitsiCanvasOverlayPosition avatarPlacement;
 /// Where the caption row (microphone meter + name) sits.
+@property (nonatomic) enum JitsiCanvasOverlayPosition namePlacement;
+/// String alias of <code>avatarPlacement</code>, for callers written before the enum existed.
+/// Unknown strings are ignored; use the enum to set a new value.
+@property (nonatomic, copy) NSString * _Nonnull avatarPosition;
+/// String alias of <code>namePlacement</code>; unknown strings are ignored.
 @property (nonatomic, copy) NSString * _Nonnull namePosition;
-/// Name text size, in points. The microphone glyphs scale with it (<code>nameFontSize + 4</code>).
+/// Name text size, in points. The microphone badge has its own <code>microphoneBadgeSize</code>.
 @property (nonatomic) CGFloat nameFontSize;
 /// SF Symbol drawn while muted; empty string draws nothing. Ignored when
 /// <code>mutedMicrophoneIcon</code> is set.
@@ -382,11 +398,18 @@ SWIFT_CLASS("_TtC6LJMeet16JitsiCanvasStyle")
 @property (nonatomic, strong) UIImage * _Nullable mutedMicrophoneIcon;
 /// Custom image replacing <code>unmutedMicrophoneSymbol</code>.
 @property (nonatomic, strong) UIImage * _Nullable unmutedMicrophoneIcon;
+/// Side of the microphone glyph and height of the level meter, in points.
+@property (nonatomic) CGFloat microphoneBadgeSize;
 /// Backing plate behind the caption row (microphone badge + name + raised hand).
 /// Clear keeps the row on the bare video.
 @property (nonatomic, strong) UIColor * _Nonnull captionBackgroundColor;
 /// Corner radius of that plate, in points.
 @property (nonatomic) CGFloat captionCornerRadius;
+/// Insets inside the plate. Defaults match the pre-enum caption (5 pt top/bottom, 8 pt
+/// leading/trailing).
+@property (nonatomic) UIEdgeInsets captionPadding;
+/// Distance from the plate to the canvas edge nearest <code>namePlacement</code>.
+@property (nonatomic) CGFloat captionMargin;
 - (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;
 /// A style carrying the documented defaults.
 + (JitsiCanvasStyle * _Nonnull)defaultStyle SWIFT_WARN_UNUSED_RESULT;

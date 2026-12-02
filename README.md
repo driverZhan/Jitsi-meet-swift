@@ -290,13 +290,20 @@ canvas?
 
 说明行的外观也整套可换：`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 用任意 `Image`
 （`Image("own-mic")`、`Image(uiImage:)` 都行，传 `nil` 不画图标），默认是 SF Symbol
-`mic.slash.fill` / `mic.fill`；图标按 `nameFontSize + 4` 缩放。非静音时电平条优先，
-把 `showsAudioLevel` 关掉才会显示 `unmutedMicrophoneIcon`。整行（举手、麦克风徽标、名称）坐在
+`mic.slash.fill` / `mic.fill`；`microphoneBadgeSize`（默认 17）同时决定图标边长与电平条高度，
+与 `nameFontSize` 独立。非静音时电平条优先，把 `showsAudioLevel` 关掉才会显示
+`unmutedMicrophoneIcon`。整行（举手、麦克风徽标、名称）坐在
 `captionBackgroundColor`（默认 `.black.opacity(0.4)`）的圆角底板上，圆角大小是
-`captionCornerRadius`（默认 8）；要旧版“文字直接压在画面上”的效果把颜色设为 `.clear`：
+`captionCornerRadius`（默认 8）；`captionPadding`（`EdgeInsets`，默认上下 5 / 左右 8）是底板内边距，
+`captionMargin`（默认 10）是底板到画布边缘的外边距。要旧版“文字直接压在画面上”的效果把
+颜色设为 `.clear`：
 
 ```swift
 session.canvasStyle.captionBackgroundColor = .clear
+session.canvasStyle.captionMargin = 4
+session.canvasStyle.captionPadding = EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
+session.canvasStyle.microphoneBadgeSize = 22
+session.canvasStyle.namePlacement = .topTrailing
 session.canvasStyle.mutedMicrophoneIcon = Image("mic-off")
 session.canvasStyle.unmutedMicrophoneIcon = Image("mic-on")
 session.canvasStyle.captionCornerRadius = 4
@@ -1096,8 +1103,10 @@ ObjC 侧的自由布局画布：`jitsiDidJoinRemoteCanvas:participantID:displayN
 `showsName`（名称）、`showsAvatar`（相机关闭时的头像）、`showsMicrophoneBadge`（静音图标）、
 `showsAudioLevel`（名称左侧随说话跳动的电平条，关掉后名称不再动）、`showsConnectionBadge`
 （左上角网络质量条）、`showsSpeakingHighlight`（说话时右下角的闪动脉冲与绿色描边，默认开）、
-`avatarSize`、`avatarPosition`、`namePosition`、`nameFontSize`；位置取
-`"center"` / `"topLeading"` / `"topTrailing"` / `"bottomLeading"` / `"bottomTrailing"`。旧的
+`avatarSize`、`nameFontSize`；位置用枚举 `JitsiCanvasOverlayPosition` 通过
+`avatarPlacement` / `namePlacement` 设置，取值 `JitsiCanvasOverlayPositionCenter` /
+`TopLeading` / `TopTrailing` / `BottomLeading` / `BottomTrailing`。旧的字符串属性
+`avatarPosition` / `namePosition` 保留为别名（读回的是同一份值，未知字符串会被忽略）。旧的
 `canvasCornerRadius` / `canvasFillMode` / `canvasShowsName` / `canvasShowsConnectionBadge` /
 `canvasAvatarSize` / `canvasShowsSpeakingHighlight` 仍然可用，是 `defaultCanvasStyle` 的快捷方式。
 说话提示在 Swift 侧对应 `ParticipantCanvasStyle.speakingHighlight`（`.ring` / `.none`），一个开关
@@ -1105,14 +1114,20 @@ ObjC 侧的自由布局画布：`jitsiDidJoinRemoteCanvas:participantID:displayN
 
 说明行的图标与底板同样可配：`mutedMicrophoneSymbol` / `unmutedMicrophoneSymbol` 换 SF Symbol
 （空串表示不画），`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 换 `UIImage`（设置后优先于符号，
-一般是宿主自己的 `[UIImage imageNamed:]` 资源）；非静音时电平条优先，关掉 `showsAudioLevel`
-才显示非静音图标。整行（举手、麦克风徽标、名称）的背景是 `captionBackgroundColor`
-（`UIColor`，默认黑 40% 透明），圆角是 `captionCornerRadius`（默认 8），设成透明色即回到旧样式。
+一般是宿主自己的 `[UIImage imageNamed:]` 资源），`microphoneBadgeSize`（默认 17）同时控制图标
+边长和电平条高度；非静音时电平条优先，关掉 `showsAudioLevel` 才显示非静音图标。整行（举手、
+麦克风徽标、名称）的背景是 `captionBackgroundColor`（`UIColor`，默认黑 40% 透明），圆角是
+`captionCornerRadius`（默认 8），`captionPadding`（`UIEdgeInsets`，默认上下 5 / 左右 8）是
+内边距，`captionMargin`（默认 10）是到画布边缘的外边距；设成透明背景即回到旧样式。
 
 ```objc
+sdk.defaultCanvasStyle.namePlacement = JitsiCanvasOverlayPositionTopTrailing;
 sdk.defaultCanvasStyle.mutedMicrophoneIcon = [UIImage imageNamed:@"mic_off"];
 sdk.defaultCanvasStyle.unmutedMicrophoneSymbol = @"mic.fill";
+sdk.defaultCanvasStyle.microphoneBadgeSize = 22;
 sdk.defaultCanvasStyle.captionBackgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+sdk.defaultCanvasStyle.captionPadding = UIEdgeInsetsMake(5, 8, 5, 8);
+sdk.defaultCanvasStyle.captionMargin = 4;
 sdk.defaultCanvasStyle.captionCornerRadius = 6;
 ```
 

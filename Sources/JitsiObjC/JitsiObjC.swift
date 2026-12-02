@@ -21,6 +21,43 @@ import UIKit
     }
 }
 
+/// Where an overlay (avatar or caption) sits inside a canvas. Typed replacement for the
+/// string-valued `avatarPosition` / `namePosition` properties.
+@objc public enum JitsiCanvasOverlayPosition: Int {
+    case center
+    case topLeading
+    case topTrailing
+    case bottomLeading
+    case bottomTrailing
+
+    /// The SwiftUI counterpart.
+    var core: CanvasOverlayPlacement {
+        switch self {
+        case .center: return .center
+        case .topLeading: return .topLeading
+        case .topTrailing: return .topTrailing
+        case .bottomLeading: return .bottomLeading
+        case .bottomTrailing: return .bottomTrailing
+        }
+    }
+
+    /// The string form used by the legacy `avatarPosition` / `namePosition` properties.
+    var stringValue: String { core.rawValue }
+
+    /// Parses one of `"center"`, `"topLeading"`, `"topTrailing"`, `"bottomLeading"` or
+    /// `"bottomTrailing"`; unknown strings map to nil.
+    init?(stringValue: String) {
+        switch stringValue {
+        case "center": self = .center
+        case "topLeading": self = .topLeading
+        case "topTrailing": self = .topTrailing
+        case "bottomLeading": self = .bottomLeading
+        case "bottomTrailing": self = .bottomTrailing
+        default: return nil
+        }
+    }
+}
+
 /// Verbosity of the lib-jitsi-meet log, passed to `bootstrap`.
 @objc public enum JitsiLogLevel: Int {
     case trace
@@ -129,8 +166,9 @@ public final class JitsiAudioOutputRoutes: NSObject {
 ///
 /// Each canvas starts from `JitsiSDK.defaultCanvasStyle`; override one participant with
 /// `JitsiSDK.setCanvasStyle(_:forParticipant:)` (use `"local"` for the self-view). Changes are
-/// applied live to canvases already on screen. Positions accept `"center"`, `"topLeading"`,
-/// `"topTrailing"`, `"bottomLeading"` or `"bottomTrailing"`.
+/// applied live to canvases already on screen. Positions are set with the
+/// `JitsiCanvasOverlayPosition` enum; the older string-valued `avatarPosition` /
+/// `namePosition` properties remain as aliases.
 @objcMembers
 public final class JitsiCanvasStyle: NSObject {
     /// Rounded corners of the tile, in points.
@@ -153,10 +191,21 @@ public final class JitsiCanvasStyle: NSObject {
     /// Avatar diameter while the camera is off, in points.
     public var avatarSize: CGFloat = 64 { didSet { notifyChange() } }
     /// Where the avatar sits while the camera is off.
-    public var avatarPosition: String = "center" { didSet { notifyChange() } }
+    public var avatarPlacement: JitsiCanvasOverlayPosition = .center { didSet { notifyChange() } }
     /// Where the caption row (microphone meter + name) sits.
-    public var namePosition: String = "bottomLeading" { didSet { notifyChange() } }
-    /// Name text size, in points. The microphone glyphs scale with it (`nameFontSize + 4`).
+    public var namePlacement: JitsiCanvasOverlayPosition = .bottomLeading { didSet { notifyChange() } }
+    /// String alias of `avatarPlacement`, for callers written before the enum existed.
+    /// Unknown strings are ignored; use the enum to set a new value.
+    public var avatarPosition: String {
+        get { avatarPlacement.stringValue }
+        set { if let position = JitsiCanvasOverlayPosition(stringValue: newValue) { avatarPlacement = position } }
+    }
+    /// String alias of `namePlacement`; unknown strings are ignored.
+    public var namePosition: String {
+        get { namePlacement.stringValue }
+        set { if let position = JitsiCanvasOverlayPosition(stringValue: newValue) { namePlacement = position } }
+    }
+    /// Name text size, in points. The microphone badge has its own `microphoneBadgeSize`.
     public var nameFontSize: CGFloat = 13 { didSet { notifyChange() } }
     /// SF Symbol drawn while muted; empty string draws nothing. Ignored when
     /// `mutedMicrophoneIcon` is set.
@@ -168,6 +217,8 @@ public final class JitsiCanvasStyle: NSObject {
     public var mutedMicrophoneIcon: UIImage? { didSet { notifyChange() } }
     /// Custom image replacing `unmutedMicrophoneSymbol`.
     public var unmutedMicrophoneIcon: UIImage? { didSet { notifyChange() } }
+    /// Side of the microphone glyph and height of the level meter, in points.
+    public var microphoneBadgeSize: CGFloat = 17 { didSet { notifyChange() } }
     /// Backing plate behind the caption row (microphone badge + name + raised hand).
     /// Clear keeps the row on the bare video.
     public var captionBackgroundColor: UIColor = UIColor.black.withAlphaComponent(0.4) {
@@ -175,6 +226,13 @@ public final class JitsiCanvasStyle: NSObject {
     }
     /// Corner radius of that plate, in points.
     public var captionCornerRadius: CGFloat = 8 { didSet { notifyChange() } }
+    /// Insets inside the plate. Defaults match the pre-enum caption (5 pt top/bottom, 8 pt
+    /// leading/trailing).
+    public var captionPadding: UIEdgeInsets = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 8) {
+        didSet { notifyChange() }
+    }
+    /// Distance from the plate to the canvas edge nearest `namePlacement`.
+    public var captionMargin: CGFloat = 10 { didSet { notifyChange() } }
 
     fileprivate var onChange: (() -> Void)?
 
@@ -3679,8 +3737,8 @@ private extension JitsiCanvasStyle {
             showsMicrophoneBadge: showsMicrophoneBadge,
             showsConnectionBadge: showsConnectionBadge,
             speakingHighlight: showsSpeakingHighlight ? .ring : .none,
-            avatarPlacement: CanvasOverlayPlacement(rawValue: avatarPosition) ?? .center,
-            namePlacement: CanvasOverlayPlacement(rawValue: namePosition) ?? .bottomLeading,
+            avatarPlacement: avatarPlacement.core,
+            namePlacement: namePlacement.core,
             nameFontSize: nameFontSize,
             showsAvatar: showsAvatar,
             showsAudioLevel: showsAudioLevel,
@@ -3688,8 +3746,16 @@ private extension JitsiCanvasStyle {
                 ?? symbolImage(mutedMicrophoneSymbol),
             unmutedMicrophoneIcon: unmutedMicrophoneIcon.map { Image(uiImage: $0) }
                 ?? symbolImage(unmutedMicrophoneSymbol),
+            microphoneBadgeSize: microphoneBadgeSize,
             captionBackgroundColor: Color(uiColor: captionBackgroundColor),
-            captionCornerRadius: captionCornerRadius
+            captionCornerRadius: captionCornerRadius,
+            captionPadding: EdgeInsets(
+                top: captionPadding.top,
+                leading: captionPadding.left,
+                bottom: captionPadding.bottom,
+                trailing: captionPadding.right
+            ),
+            captionMargin: captionMargin
         )
     }
 

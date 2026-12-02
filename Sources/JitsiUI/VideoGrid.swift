@@ -126,25 +126,29 @@ public struct VideoGrid: View {
 /// same affordance with `tile.audioLevel`.
 public struct AudioLevelMeter: View {
     public let level: Double
+    /// Height of the tallest bar in points; bar widths and spacing scale with it.
+    public let height: CGFloat
 
     /// The 0...1 RMS these meters are fed sits around 0.01–0.02 for a quiet room and
     /// 0.02–0.15 while talking (measured on device). A linear split leaves every bar dark, so
     /// the top step is mapped to `fullScale` and the curve is square-rooted to lift the low end.
     public static let fullScale: Double = 0.1
 
-    public init(level: Double) {
+    public init(level: Double, height: CGFloat = 10) {
         self.level = level
+        self.height = max(height, 1)
     }
 
     public var body: some View {
         let normalized = Swift.min(Swift.max(level / Self.fullScale, 0), 1)
         let scaled = normalized.squareRoot()
-        HStack(alignment: .bottom, spacing: 1.5) {
+        let factor = height / 10
+        HStack(alignment: .bottom, spacing: 1.5 * factor) {
             ForEach(0..<4, id: \.self) { index in
                 let threshold = Double(index + 1) / 4
-                RoundedRectangle(cornerRadius: 1)
+                RoundedRectangle(cornerRadius: factor)
                     .fill(scaled >= threshold ? Color.green : Color.white.opacity(0.3))
-                    .frame(width: 2.5, height: 4 + CGFloat(index) * 2)
+                    .frame(width: 2.5 * factor, height: (4 + CGFloat(index) * 2) * factor)
             }
         }
         .animation(.linear(duration: 0.1), value: scaled)

@@ -271,27 +271,30 @@ JitsiSDK *sdk = JitsiSDK.shared;
 
 // 默认样式：所有画布
 sdk.defaultCanvasStyle.cornerRadius = 10;
-sdk.defaultCanvasStyle.fillMode = @"fit";      // "fill" 裁切铺满；"fit" 整帧可见并留黑边
+sdk.defaultCanvasStyle.fillMode = JitsiCanvasFillModeFit;  // Fill 裁切铺满；Fit 整帧可见并留黑边
 sdk.defaultCanvasStyle.showsName = YES;
 sdk.defaultCanvasStyle.showsMicrophoneBadge = YES;
 sdk.defaultCanvasStyle.showsConnectionBadge = YES;
 sdk.defaultCanvasStyle.avatarSize = 56;        // 摄像头关闭时的头像直径
-sdk.defaultCanvasStyle.avatarPosition = @"center";
-sdk.defaultCanvasStyle.namePosition = @"bottomLeading";
+sdk.defaultCanvasStyle.avatarPlacement = JitsiCanvasOverlayPositionCenter;
+sdk.defaultCanvasStyle.namePlacement = JitsiCanvasOverlayPositionBottomLeading;
 sdk.defaultCanvasStyle.nameFontSize = 13;
 
 // 说明行：图标可换（SF Symbol 或自己的 UIImage 资源），整行有可配的圆角底板
 sdk.defaultCanvasStyle.mutedMicrophoneSymbol = @"mic.slash.fill";
 sdk.defaultCanvasStyle.unmutedMicrophoneSymbol = @"mic.fill";
 sdk.defaultCanvasStyle.mutedMicrophoneIcon = [UIImage imageNamed:@"mic_off"];   // 优先于符号
+sdk.defaultCanvasStyle.microphoneBadgeSize = 22;      // 图标边长 = 电平条高度
 sdk.defaultCanvasStyle.captionBackgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+sdk.defaultCanvasStyle.captionPadding = UIEdgeInsetsMake(5, 8, 5, 8);          // 底板内边距
+sdk.defaultCanvasStyle.captionMargin = 4;                                      // 到底画布的外边距
 sdk.defaultCanvasStyle.captionCornerRadius = 6;
 
 // 只改本机自拍；远端继续走默认样式
 JitsiCanvasStyle *local = [JitsiCanvasStyle defaultStyle];
-local.avatarPosition = @"topLeading";
+local.avatarPlacement = JitsiCanvasOverlayPositionTopLeading;
 local.avatarSize = 72;
-local.namePosition = @"bottomTrailing";
+local.namePlacement = JitsiCanvasOverlayPositionBottomTrailing;
 local.nameFontSize = 16;
 [sdk setCanvasStyle:local forParticipant:@"local"];
 
@@ -299,17 +302,21 @@ local.nameFontSize = 16;
 [sdk setCanvasStyle:nil forParticipant:remoteParticipantID];
 ```
 
-位置字段统一取 `"center"` / `"topLeading"` / `"topTrailing"` / `"bottomLeading"` /
-`"bottomTrailing"`。`avatarPosition` / `avatarSize` 控制摄像头关闭时的头像位置与直径；
-`namePosition` / `nameFontSize` 控制底部说明行（举手、麦克风电平 + 名称）的位置与字号。
+位置字段统一用 `JitsiCanvasOverlayPosition` 枚举，通过 `avatarPlacement` / `namePlacement`
+设置；取值 `JitsiCanvasOverlayPositionCenter` / `TopLeading` / `TopTrailing` / `BottomLeading` /
+`BottomTrailing`。旧的 `avatarPosition` / `namePosition` 字符串属性保留为别名，未知字符串忽略。
+`avatarPlacement` / `avatarSize` 控制摄像头关闭时的头像位置与直径；`namePlacement` /
+`nameFontSize` 控制底部说明行（举手、麦克风电平 + 名称）的位置与字号。
 旧的 `canvasCornerRadius` / `canvasFillMode` / `canvasShowsName` / `canvasShowsConnectionBadge` /
 `canvasAvatarSize` 仍可用，是 `defaultCanvasStyle` 对应字段的快捷方式。
 
 说明行的图标与底板：`mutedMicrophoneSymbol` / `unmutedMicrophoneSymbol` 换 SF Symbol（空串不画），
-`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 换 `UIImage`（设置后优先于符号）；图标按
-`nameFontSize + 4` 缩放。非静音且开着 `showsAudioLevel` 时电平条占那个位置，关掉才显示非静音图标。
-整行背景是 `captionBackgroundColor`（默认黑 40%），圆角是 `captionCornerRadius`（默认 8）；
-设成 `[UIColor clearColor]` 即回到旧版“文字直接压在画面上”。
+`mutedMicrophoneIcon` / `unmutedMicrophoneIcon` 换 `UIImage`（设置后优先于符号），
+`microphoneBadgeSize`（默认 17）同时控制图标边长与电平条高度，不再跟随 `nameFontSize`。
+非静音且开着 `showsAudioLevel` 时电平条占那个位置，关掉才显示非静音图标。整行背景是
+`captionBackgroundColor`（默认黑 40%），圆角是 `captionCornerRadius`（默认 8），
+`captionPadding`（`UIEdgeInsets`，默认上下 5 / 左右 8）是底板内边距，`captionMargin`（默认 10）
+是到底画布边缘的外边距；设成 `[UIColor clearColor]` 即回到旧版“文字直接压在画面上”。
 
 ### 5.3 16:9 自适应画廊（实例）
 
@@ -692,7 +699,7 @@ bootstrap ──> connect ──> preparePreview ──> joinPreparedRoom ──
 | 模拟器没有画面 | 模拟器无摄像头，本机/远端显示黑底 + 名字/电平/头像；真机才有画面 |
 | 远端一直黑屏 | 确认 `canRetryConnection` 未为 YES、媒体未中断；检查画布视图是否已 `addSubview:` 到可见宿主 |
 | 画面被拉伸/裁切 | 用 16:9 容器 + `defaultCanvasStyle.fillMode = @"fit"` |
-| 头像/名称位置不合适 | 调 `avatarPosition` / `namePosition` / `avatarSize` / `nameFontSize`，可按人覆盖 |
+| 头像/名称位置不合适 | 调 `avatarPlacement` / `namePlacement`（`JitsiCanvasOverlayPosition`）、`avatarSize` / `nameFontSize`，可按人覆盖 |
 
 ---
 

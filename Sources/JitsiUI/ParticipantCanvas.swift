@@ -59,16 +59,23 @@ public struct ParticipantCanvasStyle: Sendable {
     /// the participant talks; the mute icon stays under `showsMicrophoneBadge`.
     public var showsAudioLevel: Bool
     /// Glyph drawn while muted instead of the `mic.slash` default. `nil` draws nothing;
-    /// symbols and custom assets both render at `nameFontSize + 4` points.
+    /// symbols and custom assets both render at `microphoneBadgeSize` points.
     public var mutedMicrophoneIcon: Image?
     /// Glyph drawn while the microphone is open and `showsAudioLevel` is off. With the level
     /// meter on, the meter takes that slot.
     public var unmutedMicrophoneIcon: Image?
+    /// Side of the microphone glyph and height of the level meter, in points. Independent of
+    /// `nameFontSize` so a custom badge can be enlarged without changing the name.
+    public var microphoneBadgeSize: CGFloat
     /// Backing plate behind the caption row (microphone badge + name + raised hand).
     /// `.clear` leaves the row on the bare video, matching the pre-plate look.
     public var captionBackgroundColor: Color
     /// Corner radius of that plate, in points.
     public var captionCornerRadius: CGFloat
+    /// Insets inside the plate, around its content.
+    public var captionPadding: EdgeInsets
+    /// Distance from the caption plate to the canvas edge nearest `namePlacement`.
+    public var captionMargin: CGFloat
     /// The connection-quality bars, pinned to the top-left corner.
     public var showsConnectionBadge: Bool
     public var speakingHighlight: SpeakingHighlight
@@ -88,8 +95,11 @@ public struct ParticipantCanvasStyle: Sendable {
         showsAudioLevel: Bool = true,
         mutedMicrophoneIcon: Image? = Image(systemName: "mic.slash.fill"),
         unmutedMicrophoneIcon: Image? = Image(systemName: "mic.fill"),
+        microphoneBadgeSize: CGFloat = 17,
         captionBackgroundColor: Color = Color.black.opacity(0.4),
-        captionCornerRadius: CGFloat = 8
+        captionCornerRadius: CGFloat = 8,
+        captionPadding: EdgeInsets = EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8),
+        captionMargin: CGFloat = 10
     ) {
         self.videoFillMode = videoFillMode
         self.cornerRadius = cornerRadius
@@ -103,8 +113,11 @@ public struct ParticipantCanvasStyle: Sendable {
         self.showsAudioLevel = showsAudioLevel
         self.mutedMicrophoneIcon = mutedMicrophoneIcon
         self.unmutedMicrophoneIcon = unmutedMicrophoneIcon
+        self.microphoneBadgeSize = microphoneBadgeSize
         self.captionBackgroundColor = captionBackgroundColor
         self.captionCornerRadius = captionCornerRadius
+        self.captionPadding = captionPadding
+        self.captionMargin = captionMargin
         self.showsConnectionBadge = showsConnectionBadge
         self.speakingHighlight = speakingHighlight
     }
@@ -325,7 +338,7 @@ public struct ParticipantCanvasContent: View {
                 if row?.audioMuted ?? true {
                     microphoneIcon(style.mutedMicrophoneIcon, tint: .red)
                 } else if style.showsAudioLevel {
-                    AudioLevelMeter(level: row?.audioLevel ?? 0)
+                    AudioLevelMeter(level: row?.audioLevel ?? 0, height: style.microphoneBadgeSize)
                 } else {
                     microphoneIcon(style.unmutedMicrophoneIcon, tint: .white)
                 }
@@ -338,19 +351,18 @@ public struct ParticipantCanvasContent: View {
         }
         .foregroundStyle(.white)
         .shadow(radius: 2)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(style.captionPadding)
         .background(
             style.captionBackgroundColor,
             in: RoundedRectangle(cornerRadius: style.captionCornerRadius, style: .continuous)
         )
-        .padding(10)
+        .padding(style.captionMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: style.namePlacement.alignment)
         .allowsHitTesting(false)
     }
 
-    /// Draws a microphone glyph at the caption's text size, so an SF Symbol and a custom
-    /// asset occupy the same box regardless of the asset's intrinsic size.
+    /// Draws a microphone glyph at `microphoneBadgeSize`, so an SF Symbol and a custom asset
+    /// occupy the same box regardless of the asset's intrinsic size.
     @ViewBuilder
     private func microphoneIcon(_ icon: Image?, tint: Color) -> some View {
         if let icon {
@@ -358,7 +370,7 @@ public struct ParticipantCanvasContent: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: style.nameFontSize + 4, height: style.nameFontSize + 4)
+                .frame(width: style.microphoneBadgeSize, height: style.microphoneBadgeSize)
                 .foregroundStyle(tint)
         }
     }
