@@ -278,6 +278,11 @@ public final class JitsiSDK: NSObject {
     /// own canvas (id `"<participantID>-screen"`, named "<name> 的屏幕") next to the camera
     /// canvas. On: the share replaces the camera inside that participant's single canvas.
     public var mergesRemoteScreenShareWithCamera = false
+    /// Set before `bootstrap`. False freezes camera capture at the angle the camera starts on,
+    /// so turning the phone no longer rotates the self view, remote peers or local recording.
+    /// A later `bootstrap` (including one that reuses the installed engine) pushes the value to
+    /// the live capture pipeline. Default true.
+    public var videoFollowsDeviceRotation = true
     /// Built-in route a call starts on: `.speaker` (default) or `.receiver`. Read at
     /// `bootstrap`; applied on every audio-session activation, so a new call never inherits
     /// the route the previous one ended on. Headphones, Bluetooth and CarPlay still win.
@@ -608,6 +613,7 @@ public final class JitsiSDK: NSObject {
                         debugSignaling: debugSignaling,
                         useCustomAudioDevice: useCustomAudioDevice,
                         mergesRemoteScreenShareWithCamera: mergesRemoteScreenShareWithCamera,
+                        videoFollowsDeviceRotation: videoFollowsDeviceRotation,
                         preferredAudioOutput: preferredAudioOutput.requestable ?? .speaker
                     ),
                     conferenceHost: conferenceHost

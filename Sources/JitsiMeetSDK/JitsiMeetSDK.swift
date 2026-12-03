@@ -38,6 +38,7 @@ public enum JitsiMeetSDK {
         if let existing = installed {
             JitsiMeet.shared.configure(config)
             await existing.setDebugSignaling(config.debugSignaling)
+            await existing.setVideoFollowsDeviceRotation(config.videoFollowsDeviceRotation)
             return existing
         }
 
@@ -45,7 +46,8 @@ public enum JitsiMeetSDK {
         let engine = JSMeetingEngine(
             backend: backend ?? MediaBackendFactory.makeDefault(
                 capabilities: config.capabilities,
-                useCustomAudioDevice: config.useCustomAudioDevice
+                useCustomAudioDevice: config.useCustomAudioDevice,
+                videoFollowsDeviceRotation: config.videoFollowsDeviceRotation
             ),
             hostName: ServerAddress(conferenceHost).host,
             logLevel: config.logLevel,

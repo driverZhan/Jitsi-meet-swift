@@ -37,6 +37,13 @@ public struct SDKConfig: Sendable {
     /// participant still owns exactly one tile. Off by default: the share gets a tile of its
     /// own named "<name> 的屏幕", and the camera stays visible next to it.
     public var mergesRemoteScreenShareWithCamera: Bool
+    /// Keep camera capture upright as the phone turns. False freezes the capture at the angle
+    /// the camera starts on, which also fixes the self view, remote peers and local recording;
+    /// iOS 17+ rotates the buffers themselves, so this cannot be undone at the display layer.
+    /// Read when the media backend is installed, and pushed to the live capture pipeline by a
+    /// later `bootstrap` (even when the engine is reused). Calling `configure(_:)` alone does
+    /// not reconfigure capture. On by default.
+    public var videoFollowsDeviceRotation: Bool
     /// Built-in output the audio session starts on: `.speaker` (the default) or `.receiver`.
     /// Applied on every activation — the first preview/join as well as a call after a full
     /// `disconnect()` — so a new call does not inherit the route the previous one ended on.
@@ -52,6 +59,7 @@ public struct SDKConfig: Sendable {
         debugSignaling: Bool = false,
         useCustomAudioDevice: Bool = false,
         mergesRemoteScreenShareWithCamera: Bool = false,
+        videoFollowsDeviceRotation: Bool = true,
         preferredAudioOutput: AudioOutputRoute = .speaker
     ) {
         self.region = region
@@ -61,6 +69,7 @@ public struct SDKConfig: Sendable {
         self.debugSignaling = debugSignaling
         self.useCustomAudioDevice = useCustomAudioDevice
         self.mergesRemoteScreenShareWithCamera = mergesRemoteScreenShareWithCamera
+        self.videoFollowsDeviceRotation = videoFollowsDeviceRotation
         self.preferredAudioOutput = preferredAudioOutput
     }
 }

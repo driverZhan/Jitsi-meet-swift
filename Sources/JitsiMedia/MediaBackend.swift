@@ -135,6 +135,8 @@ public protocol MediaBackend: AnyObject {
     func applyVideoConstraints(_ constraints: VideoConstraints, for trackID: TrackID) async throws
         -> VideoTrackCapabilities
     func setTrackMuted(_ trackID: TrackID, muted: Bool) async throws
+    /// Freezes or resumes camera capture orientation. Backends without a camera ignore it.
+    func setVideoFollowsDeviceRotation(_ enabled: Bool) async
     /// Applies a virtual background to the live camera. The effect happens between capture
     /// and encoding, on the same track, so the sender and the SDP are untouched. Modes that
     /// need a camera fail when none is live; `.none` is always accepted so the effect can be
@@ -174,6 +176,9 @@ public extension MediaBackend {
 
     func setAudioOutputObserver(_: ((AudioOutputRoute) -> Void)?) {}
 
+    /// Synthetic and placeholder backends have no camera to rotate.
+    func setVideoFollowsDeviceRotation(_: Bool) async {}
+
     /// Synthetic and placeholder tracks have no camera formats to inspect or change.
     func videoCapabilities(for _: TrackID) async throws -> VideoTrackCapabilities {
         throw JitsiError.unsupported("videoCapabilities")
@@ -195,10 +200,15 @@ public enum MediaBackendFactory {
     /// loudly instead of pretending a conference can be started.
     public static func makeDefault(
         capabilities: MediaCapabilities,
-        useCustomAudioDevice: Bool = false
+        useCustomAudioDevice: Bool = false,
+        videoFollowsDeviceRotation: Bool = true
     ) -> MediaBackend {
         #if canImport(WebRTC)
-        return WebRTCBackend(capabilities: capabilities, useCustomAudioDevice: useCustomAudioDevice)
+        return WebRTCBackend(
+            capabilities: capabilities,
+            useCustomAudioDevice: useCustomAudioDevice,
+            videoFollowsDeviceRotation: videoFollowsDeviceRotation
+        )
         #else
         return UnavailableMediaBackend(capabilities: capabilities)
         #endif

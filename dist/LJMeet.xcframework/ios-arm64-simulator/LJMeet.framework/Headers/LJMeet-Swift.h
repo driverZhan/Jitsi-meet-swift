@@ -487,6 +487,11 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// own canvas (id <code>"<participantID>-screen"</code>, named “<name> 的屏幕”) next to the camera
 /// canvas. On: the share replaces the camera inside that participant’s single canvas.
 @property (nonatomic) BOOL mergesRemoteScreenShareWithCamera;
+/// Set before <code>bootstrap</code>. False freezes camera capture at the angle the camera starts on,
+/// so turning the phone no longer rotates the self view, remote peers or local recording.
+/// A later <code>bootstrap</code> (including one that reuses the installed engine) pushes the value to
+/// the live capture pipeline. Default true.
+@property (nonatomic) BOOL videoFollowsDeviceRotation;
 /// Built-in route a call starts on: <code>.speaker</code> (default) or <code>.receiver</code>. Read at
 /// <code>bootstrap</code>; applied on every audio-session activation, so a new call never inherits
 /// the route the previous one ended on. Headphones, Bluetooth and CarPlay still win.

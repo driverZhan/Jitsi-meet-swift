@@ -1699,3 +1699,25 @@ DemoObjC 的顶栏有 `person.crop.rectangle` 按钮（None / Blur / Choose imag
 `virtual background → blur`，顶栏按钮变绿（`virtualBackgroundMode == "blur"`）；模拟器无摄像头
 帧，分割与合成只能看真机。`dist/LJMeet.xcframework` 需在改动 SDK 后重跑
 `./Scripts/build-xcframework.sh` 才会带上新 API（DemoObjC 直接链接 `dist/`）。
+
+### 12.10 关闭视频画面随手机旋转
+
+摄像头方向由采集管道管理：iOS 17+ 用 `AVCaptureDevice.RotationCoordinator` 把缓冲区**物理转正**，
+帧的 rotation 恒为 0；iOS 15/16 则给传感器方向的缓冲写 rotation 元数据。所以这个开关必须在
+**采集端**生效——只忽略帧元数据无法阻止 iOS 17+ 的画面旋转。关闭后，采集方向冻结在摄像头启动
+时的角度：本机自拍、远端收到的画面和本地录制都不再跟随手机转动，画面保持在启动时的方向。
+
+```swift
+try await JitsiMeetSDK.bootstrap(
+    config: SDKConfig(videoFollowsDeviceRotation: false),   // 默认 true
+    conferenceHost: host
+)
+```
+
+ObjC 门面在 `bootstrap` 前设 `JitsiSDK.shared.videoFollowsDeviceRotation = NO`。首次在安装媒体
+后端时读取；如果引擎已经安装，再调一次 `bootstrap` 会把新值推给采集管道并立即重配方向
+（与 `setDebugSignaling` 的处理方式相同），不需要 `shutdown()`。只调
+`JitsiMeet.shared.configure(_:)` 不会更新采集管道。
+
+关闭后切换前后摄像头会按切换时的方向重新冻结；如果希望画面是横屏，请在摄像头启动前把设备摆到
+目标方向。

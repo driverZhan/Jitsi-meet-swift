@@ -24,7 +24,7 @@ public final class WebRTCBackend: MediaBackend {
 
     private let factory: RTCPeerConnectionFactory
     private let discovery = CaptureCoordinator()
-    private let pipeline = CapturePipeline()
+    private let pipeline: CapturePipeline
     private let frames = FrameHub()
     private static let audioLog = Logger(subsystem: "org.jitsi.sdk", category: "audio")
 
@@ -52,8 +52,13 @@ public final class WebRTCBackend: MediaBackend {
     /// libwebrtc's sources are not retained by the tracks they feed.
     private var sources: [TrackID: AnyObject] = [:]
 
-    public init(capabilities: MediaCapabilities, useCustomAudioDevice: Bool = false) {
+    public init(
+        capabilities: MediaCapabilities,
+        useCustomAudioDevice: Bool = false,
+        videoFollowsDeviceRotation: Bool = true
+    ) {
         self.capabilities = capabilities
+        self.pipeline = CapturePipeline(followsDeviceRotation: videoFollowsDeviceRotation)
         _ = Self.nativeLogBridge
         let encoderFactory = RTCDefaultVideoEncoderFactory()
         let decoderFactory = RTCDefaultVideoDecoderFactory()
@@ -449,6 +454,12 @@ public final class WebRTCBackend: MediaBackend {
             throw JitsiError.noLocalTrack(.video)
         }
         pipeline.setVirtualBackground(mode)
+    }
+
+    /// Reconfigures a live camera too: disabling freezes the current angle, enabling resumes
+    /// the rotation coordinator. A second `bootstrap` uses this when the engine is reused.
+    public func setVideoFollowsDeviceRotation(_ enabled: Bool) async {
+        pipeline.setVideoFollowsDeviceRotation(enabled)
     }
 
     public func frameStream(for trackID: TrackID) -> AsyncStream<VideoPixelFrame> {
@@ -1083,6 +1094,10 @@ private final class CapturePipeline: NSObject, AVCaptureVideoDataOutputSampleBuf
     private let queue = DispatchQueue(label: "com.jitsi.capture")
     private var videoOutput: AVCaptureVideoDataOutput?
     private var videoInput: AVCaptureDeviceInput?
+    /// False freezes capture at the angle the camera starts on. It cannot be applied at the
+    /// display layer: iOS 17+ rotates the buffers themselves and leaves no rotation metadata.
+    /// Guarded by `lock` because a second `bootstrap` can change it while capture runs.
+    private var followsDeviceRotation: Bool
 
     private let lock = NSLock()
     private var videoSource: RTCVideoSource?
@@ -1095,6 +1110,25 @@ private final class CapturePipeline: NSObject, AVCaptureVideoDataOutputSampleBuf
     /// does not silently drop the effect the user picked.
     private var virtualBackgroundMode: VirtualBackgroundMode = .none
     private let backgroundProcessor = VirtualBackgroundProcessor()
+
+    init(followsDeviceRotation: Bool) {
+        self.followsDeviceRotation = followsDeviceRotation
+        super.init()
+    }
+
+    func setVideoFollowsDeviceRotation(_ enabled: Bool) {
+        lock.lock()
+        let changed = followsDeviceRotation != enabled
+        followsDeviceRotation = enabled
+        lock.unlock()
+        guard changed else { return }
+        // Reconfigure immediately when a camera is live; otherwise the next capture start
+        // picks the new value up in `configureRotation`.
+        queue.async { [weak self] in
+            guard let self, let device = self.videoInput?.device else { return }
+            self.configureRotation(for: device)
+        }
+    }
 
     /// Frames already in flight keep the old mode; the next sample picks this one up.
     func setVirtualBackground(_ mode: VirtualBackgroundMode) {
@@ -1415,8 +1449,18 @@ private final class CapturePipeline: NSObject, AVCaptureVideoDataOutputSampleBuf
     /// static default (`.landscapeLeft` on the front camera) and says nothing about how the
     /// phone is actually held, which is why the old mapping rotated every frame 90° off.
     private func configureRotation(for device: AVCaptureDevice) {
-        stopRotationTracking()
+        // Keep `physicalRotation` until the new angle is applied: clearing it here would make
+        // a live reconfiguration read the old upright buffers as metadata-rotated frames.
+        stopRotationTracking(resetPhysicalRotation: false)
         guard let connection = videoOutput?.connection(with: .video) else { return }
+
+        lock.lock()
+        let follows = followsDeviceRotation
+        lock.unlock()
+        guard follows else {
+            freezeRotation(for: device, connection: connection)
+            return
+        }
 
         if #available(iOS 17.0, *) {
             let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
@@ -1455,6 +1499,37 @@ private final class CapturePipeline: NSObject, AVCaptureVideoDataOutputSampleBuf
         }
     }
 
+    /// Applies the camera's current upright angle once and never tracks it again, so turning
+    /// the phone changes neither the buffers (iOS 17+) nor their metadata (iOS 15/16). The
+    /// first picture stays upright because the start angle is applied before the freeze.
+    private func freezeRotation(for device: AVCaptureDevice, connection: AVCaptureConnection) {
+        NSLog("[jitsi-media] video rotation frozen (followsDeviceRotation=false)")
+
+        if #available(iOS 17.0, *) {
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+            rotationCoordinator = coordinator
+            captureAngleObservation = coordinator.observe(
+                \.videoRotationAngleForHorizonLevelCapture,
+                options: [.initial]
+            ) { [weak self] _, change in
+                guard let self, let angle = change.newValue else { return }
+                self.queue.async { self.applyCaptureAngle(angle, to: connection) }
+            }
+            return
+        }
+
+        // iOS 15/16: freeze the metadata rotation at the orientation the camera starts in.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            let initial = Self.uprightOrientation(UIDevice.current.orientation)
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            self.lock.lock()
+            self.deviceOrientation = initial
+            self.lock.unlock()
+        }
+    }
+
     @available(iOS 17.0, *)
     private func applyCaptureAngle(_ angle: CGFloat, to connection: AVCaptureConnection) {
         guard connection.isVideoRotationAngleSupported(angle) else { return }
@@ -1465,7 +1540,7 @@ private final class CapturePipeline: NSObject, AVCaptureVideoDataOutputSampleBuf
         NSLog("[jitsi-media] capture rotated to %.0f° (buffers now upright)", angle)
     }
 
-    private func stopRotationTracking() {
+    private func stopRotationTracking(resetPhysicalRotation: Bool = true) {
         captureAngleObservation?.invalidate()
         captureAngleObservation = nil
         rotationCoordinator = nil
@@ -1474,6 +1549,7 @@ private final class CapturePipeline: NSObject, AVCaptureVideoDataOutputSampleBuf
             orientationObserver = nil
             UIDevice.current.endGeneratingDeviceOrientationNotifications()
         }
+        guard resetPhysicalRotation else { return }
         lock.lock()
         physicalRotation = false
         lock.unlock()

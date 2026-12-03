@@ -925,6 +925,10 @@ public final class JSMeetingEngine: MeetingEngine {
         _ = try? await host.invoke("lib.setDebug", args: .object(["enabled": .bool(enabled)]))
     }
 
+    public func setVideoFollowsDeviceRotation(_ enabled: Bool) async {
+        await backend.setVideoFollowsDeviceRotation(enabled)
+    }
+
     // MARK: - Event reduction
 
     private func reduce(name: String, payload: JSONValue) {

@@ -32,6 +32,17 @@ final class CustomAudioDeviceConfigTests: XCTestCase {
     }
 }
 
+final class VideoRotationConfigTests: XCTestCase {
+    /// Existing clients keep seeing rotated video unless they explicitly opt out.
+    func testFrameRotationIsFollowedByDefault() {
+        XCTAssertTrue(SDKConfig().videoFollowsDeviceRotation)
+    }
+
+    func testFrameRotationCanBeDisabled() {
+        XCTAssertFalse(SDKConfig(videoFollowsDeviceRotation: false).videoFollowsDeviceRotation)
+    }
+}
+
 final class JSONValueTests: XCTestCase {
     func testRoundTripThroughData() throws {
         let value: JSONValue = .object([

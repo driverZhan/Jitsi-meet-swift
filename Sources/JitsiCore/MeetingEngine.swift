@@ -209,6 +209,8 @@ public protocol MeetingEngine: AnyObject {
     // Diagnostics
     func statisticsSnapshot() async throws -> JSONValue
     func setDebugSignaling(_ enabled: Bool) async
+    /// Freezes or resumes camera capture orientation. Engines without a camera ignore it.
+    func setVideoFollowsDeviceRotation(_ enabled: Bool) async
 }
 
 public extension MeetingEngine {
@@ -501,4 +503,6 @@ public extension MeetingEngine {
     }
 
     func setDebugSignaling(_ enabled: Bool) async {}
+
+    func setVideoFollowsDeviceRotation(_: Bool) async {}
 }

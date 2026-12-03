@@ -420,6 +420,21 @@ local.nameFontSize = 16;
 实际实现见 `DemoObjC/Sources/ViewController.m`，它还处理了重连时同名画布重复下发、
 离会时统一清空、以及本机自拍在预览页与会议 tile 之间的移动。
 
+### 5.5 视频画面方向
+
+摄像头方向在采集端处理（iOS 17+ 物理旋转缓冲区，iOS 15/16 写 rotation 元数据），所以要在
+`bootstrap` 前关闭，不能只改已经显示的画布：
+
+```objectivec
+JitsiSDK.shared.videoFollowsDeviceRotation = NO;  // 默认 YES
+[JitsiSDK.shared bootstrapWithConferenceHost:@"meet.example.org" …
+                                  completion:^(NSError *error) {}];
+```
+
+Swift 侧对应 `SDKConfig(videoFollowsDeviceRotation: false)`。关闭后采集方向冻结在摄像头启动时的
+角度，本机自拍、远端画面和本地录制都不再跟随手机旋转；画面保持在启动时的方向。首次安装媒体
+后端时读取；引擎已存在时再调一次 `bootstrap` 会立即把新值应用到采集管道，不需要 `shutdown()`。
+
 ---
 
 ## 6. 控制栏

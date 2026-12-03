@@ -1,6 +1,6 @@
 PODS:
   - JitsiWebRTC (155.0.1)
-  - LJMeet (1.0.9):
+  - LJMeet (1.0.12):
     - JitsiWebRTC (~> 155.0)
 
 DEPENDENCIES:
@@ -16,7 +16,7 @@ EXTERNAL SOURCES:
 
 SPEC CHECKSUMS:
   JitsiWebRTC: a8ac2b2b54c523fb156016de4ab86b6666dc99d9
-  LJMeet: d3cf858e46373db99e85eec8ff68cef672cff69e
+  LJMeet: bff38df5d4d52b262d0867ddb5abc7bf122910ba
 
 PODFILE CHECKSUM: abca273413eb2df66f77e0283ab167c9ba7d2848
 
