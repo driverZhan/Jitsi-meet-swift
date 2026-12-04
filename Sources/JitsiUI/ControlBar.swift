@@ -1,4 +1,5 @@
 import JitsiCore
+import JitsiMedia
 import SwiftUI
 
 /// Mute, camera, quality, chat and hang-up.
@@ -37,6 +38,16 @@ public struct ControlBar: View {
 
             #if canImport(ReplayKit)
             Button {
+                // iOS 27+: ScreenCaptureKit is driven by `startScreenShare` (the SDK shows the
+                // system picker itself), so the same button starts and stops the share.
+                if ScreenShareConfiguration.usesSystemContentPicker {
+                    if model.isScreenSharing {
+                        model.runControl { await model.stopScreenShare() }
+                    } else {
+                        model.runControl { try await model.startScreenShare() }
+                    }
+                    return
+                }
                 model.runControl { try await model.startScreenShare() }
                 showsScreenShare = true
             } label: {

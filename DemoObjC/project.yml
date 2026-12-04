@@ -29,7 +29,10 @@ targets:
     # OTHER_LDFLAGS 注入全部 -framework（含 Accelerate/AVFoundation/CoreMedia/
     # CoreVideo/CoreImage/JavaScriptCore/ReplayKit/SwiftUI/UIKit/Combine/Network/
     # UserNotifications），这里再列一遍会重复链接。
-    dependencies: []
+    # 屏幕共享需要广播上传扩展随 app 一起打包（Embed App Extensions）。
+    dependencies:
+      - target: JitsiBroadcastExtension
+        codeSign: true
     info:
       path: Info.plist
       properties:
@@ -54,3 +57,57 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.jitsi.swift.objc.demo
         PRODUCT_NAME: JitsiObjCDemo
+        # 屏幕共享：与广播扩展共用 App Group（SDK 默认 group.com.jitsi.meetsdk）。
+        CODE_SIGN_ENTITLEMENTS: JitsiObjCDemo.entitlements
+
+  # ReplayKit 的广播上传扩展：把系统屏幕帧写进 App Group 的 socket，宿主 app 收到后
+  # 作为 desktop track 发给会议。没有这个 target，startScreenShare 只会创建轨道而永远
+  # 没有画面。
+  JitsiBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: BroadcastExtension
+    dependencies:
+      # 只链接、不嵌入：LJMeet 是静态框架，ScreenShareBroadcastSender 就在里面。
+      - framework: ../dist/LJMeet.xcframework
+        embed: false
+      # LJMeet 的 Swift module 编译期依赖 WebRTC module。SwiftPM 静态库按 module 整体成
+      # 一个 object，用到 sender 就会带上 WebRTC 引用，所以扩展要自己嵌入并签名一份
+      # WebRTC（不能依赖宿主 app 的 Frameworks）。
+      - framework: Pods/JitsiWebRTC/WebRTC.xcframework
+        embed: true
+        codeSign: true
+    info:
+      path: BroadcastExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Jitsi ObjC Broadcast
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.jitsi.swift.objc.demo.broadcast
+        PRODUCT_NAME: JitsiBroadcastExtension
+        CODE_SIGN_ENTITLEMENTS: BroadcastExtension/BroadcastExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+schemes:
+  JitsiObjCDemo:
+    build:
+      targets:
+        JitsiObjCDemo: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

@@ -46,7 +46,9 @@ public final class WebRTCBackend: MediaBackend {
         let track: RTCVideoTrack
         let source: RTCVideoSource
         let capturer: RTCVideoCapturer
-        let receiver: ScreenShareReceiver
+        /// Stops whichever capture feeds the track: the App Group socket (iOS 26 and
+        /// earlier) or the in-process ScreenCaptureKit stream (iOS 27 and later).
+        let stop: () -> Void
     }
 
     /// libwebrtc's sources are not retained by the tracks they feed.
@@ -240,7 +242,7 @@ public final class WebRTCBackend: MediaBackend {
         remoteTracks.removeAll()
         sources.removeAll()
         lock.unlock()
-        screen?.receiver.stop()
+        screen?.stop()
         for peer in live {
             peer.close()
         }
@@ -310,7 +312,7 @@ public final class WebRTCBackend: MediaBackend {
         }
         let videoStillLive = localTracks.values.contains { $0.kind == "video" }
         lock.unlock()
-        stoppedScreen?.receiver.stop()
+        stoppedScreen?.stop()
         frames.clear(trackIDs)
         for track in doomed {
             // libwebrtc has no `stop` on a track; disabling it is how a track ends.
@@ -341,12 +343,40 @@ public final class WebRTCBackend: MediaBackend {
         let source = factory.videoSource(forScreenCast: true)
         let capturer = RTCVideoCapturer(delegate: source)
         let track = factory.videoTrack(with: source, trackId: UUID().uuidString)
+
+        let stopCapturing: () -> Void
+        #if canImport(ScreenCaptureKit)
+        if #available(iOS 27.0, *) {
+            // iOS 27 replaces the broadcast extension with ScreenCaptureKit: frames arrive
+            // in this process, so the SDK presents the system content-sharing picker itself
+            // and the host does not ship `RPSystemBroadcastPickerView`.
+            let share = ScreenCaptureKitShare(
+                onFrame: { [weak self] frame in
+                    self?.renderScreenFrame(frame, source: source, capturer: capturer)
+                },
+                onFailure: { error in
+                    NSLog("[jitsi-media] screen share failed: %@", "\(error)")
+                })
+            share.start()
+            stopCapturing = { share.stop() }
+        } else {
+            let receiver = ScreenShareReceiver()
+            try receiver.start { [weak self] frame in
+                self?.renderScreenFrame(frame, source: source, capturer: capturer)
+            }
+            stopCapturing = { receiver.stop() }
+        }
+        #else
+        // Built without ScreenCaptureKit (Xcode 26, or a simulator slice): ReplayKit stays
+        // the only path, so sharing needs the broadcast extension and its App Group.
         let receiver = ScreenShareReceiver()
         try receiver.start { [weak self] frame in
             self?.renderScreenFrame(frame, source: source, capturer: capturer)
         }
+        stopCapturing = { receiver.stop() }
+        #endif
 
-        let screen = ScreenTrack(track: track, source: source, capturer: capturer, receiver: receiver)
+        let screen = ScreenTrack(track: track, source: source, capturer: capturer, stop: stopCapturing)
         lock.lock()
         screenTrack = screen
         screenFormatConfigured = false
@@ -759,7 +789,9 @@ private final class WebRTCPeer: NSObject, PeerConnectionHandle, RTCPeerConnectio
         }
     }
 
-    func replaceTrack(senderID: String?, oldTrackID: TrackID?, trackID: TrackID?, kind: String?) {
+    func replaceTrack(
+        senderID: String?, oldTrackID: TrackID?, trackID: TrackID?, kind: String?, mid: String?
+    ) {
         let track = trackID.flatMap { backend?.track(for: $0) }
         if trackID != nil, track == nil {
             NSLog("[jitsi-media] replaceTrack(\(trackID!)) ignored: backend does not own this track")
@@ -769,12 +801,42 @@ private final class WebRTCPeer: NSObject, PeerConnectionHandle, RTCPeerConnectio
             connection.senders.first { $0.senderId == id }
         } ?? oldTrackID.flatMap { id in
             connection.senders.first { $0.track?.trackId == id }
-        } ?? senderForKind(kind)
+        } ?? mid.flatMap { senderForMid($0) } ?? senderForKind(kind)
         guard let sender else {
             NSLog("[jitsi-media] replaceTrack(\(trackID ?? "nil")) found no sender")
             return
         }
         sender.track = track
+    }
+
+    /// lib-jitsi-meet adds a second video source (the desktop share) by munging a new m-line
+    /// into the session, so the shim's sender has no native id. The m-line mid is the only
+    /// unambiguous pointer: every track-less video transceiver looks alike, and picking the
+    /// wrong one leaves the negotiated m-line without RTP.
+    private func senderForMid(_ mid: String) -> RTCRtpSender? {
+        connection.transceivers.first { $0.mid == mid }?.sender
+    }
+
+    func setTransceiverDirection(mid: String, direction: String) {
+        guard let transceiver = connection.transceivers.first(where: { $0.mid == mid }) else {
+            NSLog("[jitsi-media] setTransceiverDirection(\(mid)) ignored: no transceiver for that mid")
+            return
+        }
+        var error: NSError?
+        transceiver.setDirection(Self.transceiverDirection(direction), error: &error)
+        if let error {
+            NSLog("[jitsi-media] setTransceiverDirection(\(mid)=\(direction)) failed: \(error)")
+        }
+    }
+
+    private static func transceiverDirection(_ name: String) -> RTCRtpTransceiverDirection {
+        switch name {
+        case "sendonly": return .sendOnly
+        case "recvonly": return .recvOnly
+        case "inactive": return .inactive
+        case "stopped": return .stopped
+        default: return .sendRecv
+        }
     }
 
     /// A transceiver created from a remote m-line has a native sender with no track yet;

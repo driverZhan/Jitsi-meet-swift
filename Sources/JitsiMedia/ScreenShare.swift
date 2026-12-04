@@ -20,6 +20,22 @@ public enum ScreenShareConfiguration {
     /// Bundle id of the broadcast upload extension, used by `ScreenShareBroadcastPicker`.
     public static var extensionBundleIdentifier: String?
 
+    /// True when sharing runs through ScreenCaptureKit (iOS 27+, device build) and the SDK
+    /// presents the system content-sharing picker itself. Hosts must not add
+    /// `ScreenShareBroadcastPicker` in that case: the sheet would cover the system picker,
+    /// and `startScreenShare` already triggered it.
+    ///
+    /// False on iOS 26 and earlier, and in simulator slices — ScreenCaptureKit is a
+    /// device-only framework on iOS, so those builds keep the ReplayKit extension path.
+    public static var usesSystemContentPicker: Bool {
+        #if canImport(ScreenCaptureKit)
+        if #available(iOS 27.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+
     static func socketURL() -> URL? {
         FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)?

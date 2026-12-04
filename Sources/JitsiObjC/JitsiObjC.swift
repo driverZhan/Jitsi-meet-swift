@@ -1453,6 +1453,13 @@ public final class JitsiSDK: NSObject {
         }
     }
 
+    /// True when sharing runs through ScreenCaptureKit and the SDK presents the system
+    /// content-sharing picker itself (iOS 27 and later). The host must not present its own
+    /// broadcast picker or App Group preflight in that case.
+    @objc public var usesSystemScreenSharePicker: Bool {
+        ScreenShareConfiguration.usesSystemContentPicker
+    }
+
     public func startScreenShare(completion: @escaping (NSError?) -> Void) {
         media(completion: completion) { room in
             _ = try await room.startScreenShare()

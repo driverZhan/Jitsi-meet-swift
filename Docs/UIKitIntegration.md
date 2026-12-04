@@ -467,6 +467,14 @@ JitsiSDK.shared.preferredAudioOutput = JitsiAudioOutputRouteReceiver;  // 默认
 （`appGroupIdentifier`、`extensionBundleIdentifier`），模板见
 `Templates/JitsiBroadcastExtension/`；只有 ObjC 门面时请通过 bridging 或小段 Swift 配置。
 
+iOS 27 起，用 Xcode 27 构建的设备切片改走 ScreenCaptureKit：`startScreenShare` 内部直接
+`present()` 系统内容共享选择器，采集在本进程完成，不需要扩展、App Group 或
+`RPSystemBroadcastPickerView`。此时 `JitsiSDK.usesSystemScreenSharePicker`
+（Swift：`ScreenShareConfiguration.usesSystemContentPicker`）为真，控制栏不要再展示广播
+按钮/面板，也不再需要 App Group 预检；app 的 Info.plist 需要
+`NSScreenCaptureUsageDescription`，后台共享再加 `UIBackgroundModes: screen-capture`。
+系统确认（选择共享内容并点开始）仍由用户完成，这一步没有 API 可以跳过。
+
 ---
 
 ## 7. 参会者、音量与说话状态

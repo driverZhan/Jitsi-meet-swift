@@ -20,9 +20,11 @@ SwiftPM target。
    文案明确提示 “Nothing is sent until you join”，此时只采集、不发布；点 **Join now** 复用同一份
    采集入会，不会黑屏重启摄像头。配置页的 **Auto-join after connect** 会先走同一段预览再自动入会。
 3. **会议页**（全屏黑底）：
-   * **顶栏**：左侧房间名 + `昵称 · N in the room`；右侧计时、**虚拟背景**、日志、参会者四个按钮。计时来自
+   * **顶栏**：左侧房间名 + `昵称 · N in the room`；右侧计时、**屏幕共享**、**虚拟背景**、日志、参会者五个按钮。计时来自
      `meetingElapsedSeconds` / `meetingRemainingSeconds`：有会议时限时显示剩余时间（≤60 秒转红），
      否则显示自服务端建房时间起的会议时长。
+   * **屏幕共享**：顶栏的 `rectangle.on.rectangle` 按钮调用 `startScreenShareWithCompletion:`，
+     成功后弹出系统广播面板；生效时按钮变绿、图标填充。详见下面的「屏幕共享」一节。
    * **虚拟背景**：顶栏的 `person.crop.rectangle` 按钮弹出 action sheet：**None** / **Blur** /
      **Choose image…**（`PHPickerViewController`，不需要相册权限）。走 `JitsiSDK` 的
      `setVirtualBackgroundBlurEnabled:completion:` / `setVirtualBackgroundImage:completion:` /
@@ -56,6 +58,53 @@ SwiftPM target。
    预览 → 会议），`jitsiDidReceiveEvent:payload:` 把房间事件写进日志。
 8. **生命周期**：前后台切换通过 `setAppActive:` 交给 SDK 的自动重连逻辑。
 
+## 屏幕共享（startScreenShare）
+
+和「Screen」（ReplayKit 本地屏幕录制）不是一件事：屏幕共享把本机画面作为 desktop track
+发布进会议。iOS 不允许 app 直接开始广播，所以流程是「先建轨道，再让用户启动系统广播」：
+
+1. 点顶栏 **Share** → `startScreenShareWithCompletion:` 创建 desktop track 并 attach 到
+   房间，成功后弹出广播面板（`RPSystemBroadcastPickerView`，预选本工程的扩展）；
+2. 面板里选 **Jitsi ObjC Broadcast** → **Start Broadcast**：系统启动
+   `BroadcastExtension/SampleHandler.swift`，扩展把视频帧写进 App Group
+   `group.com.jitsi.meetsdk` 的 socket，宿主 app 收到后交给 libwebrtc；
+3. 再点 **Share** → `stopScreenShare`（只摘下轨道）；系统广播要从控制中心/广播控件里停，
+   iOS 没有程序化停止的 API。SDK 不监听扩展进程，广播停掉后轨道仍在（`isScreenSharing`
+   保持为真），所以结束共享要以 app 里的 Share 按钮为准，再在系统里停广播。
+
+工程侧要求：
+
+* `JitsiObjCDemo.entitlements` 与 `BroadcastExtension/BroadcastExtension.entitlements`
+  带同一个 App Group；真机签名用的 provisioning profile 也要勾选该 App Group。
+* 扩展 target 由 `project.yml` 生成（`JitsiBroadcastExtension`，随 app 嵌入），直接链接
+  `dist/LJMeet.xcframework`，并把 `Pods/JitsiWebRTC/WebRTC.xcframework` 嵌入、签名到 appex：
+  LJMeet 的 Swift module 编译期依赖 WebRTC module，而 SwiftPM 静态库按 module 整体成一个
+  object，用到 `ScreenShareBroadcastSender` 就会带上 WebRTC 引用。
+* socket 文件名改成 **`js.sock`**（`Sources/ScreenShareConfig.swift` +
+  `BroadcastExtension/SampleHandler.swift` 两处一致）。SDK 默认的 `jitsi-broadcast.sock`
+  会让真机路径正好 104 字节，而 `ScreenShareReceiver` 要求 `< 104`（`sockaddr_un.sun_path`），
+  所以默认值在真机上必然报 “socket path is too long”。改成短名后约 91 字节。
+* 点 Share 前会先跑一遍预检（App Group 容器、socket 路径长度、appex 是否内嵌），失败时直接
+  把真实原因写进日志并弹窗，不再落到 lib 的 “User canceled screen sharing prompt”。
+
+限制：
+
+* **iOS 27+ 走 ScreenCaptureKit**（需用 Xcode 27 构建）：`startScreenShareWithCompletion:`
+  自己弹系统内容共享选择器，demo 检测到 `JitsiSDK.usesSystemScreenSharePicker` 为真时跳过
+  App Group 预检和自己的广播面板；系统面板里的确认点仍需用户完成。Info.plist 已声明
+  `NSScreenCaptureUsageDescription`，后台共享再给宿主加 `UIBackgroundModes: screen-capture`。
+* **屏幕共享只能在真机验证**。模拟器的 App Group 容器路径约 170 字节，远超 `sun_path` 的
+  103 字节上限，`startScreenShare` 一定失败（预检会直接拦下）；也没有广播扩展可跑。
+* 日志里出现 `Server reported: User canceled screen sharing prompt`：lib-jitsi-meet 把所有
+  `getDisplayMedia` 失败都改写成这一句，真实原因被吞掉。看紧邻的
+  `startScreenShare blocked — …`（预检）或 Xcode console 里的 `[jitsi-js:*]` 输出。
+* `dist/LJMeet.xcframework` 模拟器切片里的 `x86_64-apple-ios-simulator.swiftmodule` 实际是
+  arm64 产物，x86_64 模拟器构建无法 `import LJMeet`。因此扩展与 `ScreenShareConfig.swift`
+  在 `#if arch(x86_64) && targetEnvironment(simulator)` 下退化为占位实现，arm64 模拟器与
+  真机走真实实现。要彻底去掉这个分支，用当前 Xcode 重跑 `./Scripts/build-xcframework.sh`。
+* 扩展进程会加载 WebRTC（11 MB）——这是 `ScreenShareBroadcastSender` 与媒体栈同处一个
+  LJMeet object 的代价。真机广播若被系统因内存杀掉，需要 SDK 侧拆出独立的轻量 sender 库。
+
 ## 启动参数（脚本/自动化）
 
 界面里能填的入口参数也支持 launch environment，方便 `simctl` 无 UI 驱动：
@@ -75,6 +124,7 @@ SwiftPM target。
 | `JITSI_DEMO_CUSTOM_ADM=1` | 连接前打开自建 ADM（`JitsiSDK.useCustomAudioDevice`，对应配置页同名开关）；改变后需重启 app |
 | `JITSI_DEMO_RECORD_SECONDS=10` | 入会后 2 秒开始本地录制，录满 N 秒自动停止，日志里打出 `recording file: <path>` |
 | `JITSI_DEMO_SCREEN_SECONDS=10` | 入会后 4 秒开始屏幕录制（ReplayKit，真机专用），**从真正开始录的那刻**计时 N 秒后停止；日志里打出 `screen recording saved: <path>` |
+| `JITSI_DEMO_SCREEN_SHARE=1` | 入会后 4 秒调用 `startScreenShare` 并弹出广播面板；模拟器只能验证调用/状态，画面要真机跑广播 |
 | `JITSI_DEMO_MERGE_SCREEN=1` | 远端屏幕共享改成"顶掉摄像头、每人一个画面"；默认是分开两个画面（`<名字>` + `<名字> 的屏幕`） |
 | `JITSI_DEMO_BACKGROUND=blur` | 入会 3 秒后打开默认模糊虚拟背景，日志打印 `virtual background → blur`；验证原生帧处理链路不需要点按钮 |
 | `JITSI_DEMO_SHEET=people` / `logs` | 入会后 2 秒自动弹出参会者或日志面板（验证 sheet 与截图） |

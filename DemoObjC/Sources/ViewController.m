@@ -4,9 +4,11 @@
 #import <LJMeet/LJMeet.h>
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
+#import <ReplayKit/ReplayKit.h>
 
 #import "PeopleSheetViewController.h"
 #import "LogSheetViewController.h"
+#import "JitsiObjCDemo-Swift.h"
 
 // Self-hosted deployment used by this workspace. Every field is editable, and nothing falls
 // back to a public service: clearing the URL simply refuses to connect. The public endpoints
@@ -20,6 +22,19 @@ static NSString *const kDefaultDisplayName = @"ObjC Guest";
 
 static NSUInteger const kMaxLogLines = 200;
 static CGFloat const kTileGap = 8;
+
+/// Must match `PRODUCT_BUNDLE_IDENTIFIER` of the JitsiBroadcastExtension target; the picker
+/// uses it to preselect that extension instead of listing every broadcast service.
+static NSString *const kBroadcastExtensionBundleID = @"org.jitsi.swift.objc.demo.broadcast";
+
+/// Screen-share wiring shared with the extension (`BroadcastExtension/SampleHandler.swift`
+/// hardcodes the same pair). The short socket name matters: with the SDK default
+/// ("jitsi-broadcast.sock") the device path is exactly 104 bytes, and the receiver requires
+/// `< 104` for `sockaddr_un.sun_path`.
+static NSString *const kScreenShareAppGroup = @"group.com.jitsi.meetsdk";
+static NSString *const kScreenShareSocketFile = @"js.sock";
+/// `ScreenShareReceiver.start` rejects socket paths at or above this many UTF-8 bytes.
+static NSUInteger const kMaxScreenShareSocketPath = 104;
 
 /// Meeting clock: `MM:SS`, widening to `HH:MM:SS` only when the room runs past an hour.
 static NSString *FormatClock(NSTimeInterval seconds) {
@@ -39,6 +54,68 @@ static UIImage *SymbolImage(NSString *name) {
     return [UIImage systemImageNamed:name withConfiguration:config];
 }
 
+
+#pragma mark - Broadcast picker
+
+/// Mirrors the SDK's own SwiftUI `ScreenSharePrompt`: iOS has no API to start a broadcast
+/// programmatically, so the user has to tap the system control. The desktop track already
+/// exists by the time this is shown; frames start as soon as the extension connects.
+@interface LJMeetBroadcastPickerController : UIViewController
+@end
+
+@implementation LJMeetBroadcastPickerController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"Share your screen";
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    title.textAlignment = NSTextAlignmentCenter;
+
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"Tap the broadcast button, then choose Jitsi ObjC Broadcast and tap Start "
+                @"Broadcast. The share stops when the broadcast stops; iOS has no API to "
+                @"start it for you.";
+    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    hint.textColor = [UIColor secondaryLabelColor];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.numberOfLines = 0;
+
+    RPSystemBroadcastPickerView *picker =
+        [[RPSystemBroadcastPickerView alloc] initWithFrame:CGRectMake(0, 0, 64, 64)];
+    picker.preferredExtension = kBroadcastExtensionBundleID;
+    picker.showsMicrophoneButton = NO;
+    picker.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [picker.widthAnchor constraintEqualToConstant:64],
+        [picker.heightAnchor constraintEqualToConstant:64],
+    ]];
+
+    UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
+    [done setTitle:@"Done" forState:UIControlStateNormal];
+    [done addTarget:self action:@selector(closeTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, hint, picker, done]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 18;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:28],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-28],
+    ]];
+}
+
+- (void)closeTapped:(id)sender {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
 
 #pragma mark - Demo controller
 
@@ -160,6 +237,17 @@ static UIImage *SymbolImage(NSString *name) {
 @property (nonatomic, assign) BOOL didApplyAutoBackground;
 @property (nonatomic, strong) UIButton *backgroundButton;
 
+// Screen share: the desktop track is created by the SDK, frames arrive from the broadcast
+// extension. True between the tap and the SDK completion so a double tap cannot start twice.
+@property (nonatomic, strong) UIButton *screenShareButton;
+@property (nonatomic, assign) BOOL screenShareTransitioning;
+/// Presented instructions + system broadcast picker; kept so it can be dismissed on leave.
+@property (nonatomic, strong) LJMeetBroadcastPickerController *broadcastPickerController;
+/// `JITSI_DEMO_SCREEN_SHARE=1` starts the share after joining, so the API path can be driven
+/// from `simctl`/`devicectl` (the system broadcast still needs a device and a user tap).
+@property (nonatomic, assign) BOOL autoScreenShareRequested;
+@property (nonatomic, assign) BOOL didStartAutoScreenShare;
+
 @end
 
 @implementation ViewController
@@ -171,6 +259,11 @@ static UIImage *SymbolImage(NSString *name) {
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
     [JitsiSDK shared].delegate = self;
+    // Must run before the first share: the receiver binds this socket when
+    // `startScreenShareWithCompletion:` runs.
+    [LJMeetScreenShareConfig configureWithAppGroup:kScreenShareAppGroup
+                                    socketFileName:kScreenShareSocketFile
+                                  extensionBundleID:kBroadcastExtensionBundleID];
     // `fit` letterboxes inside every 16:9 tile: whole frame, no crop, no stretch.
     JitsiSDK *sdk = [JitsiSDK shared];
     sdk.defaultCanvasStyle.fillMode = JitsiCanvasFillModeFit;
@@ -249,6 +342,7 @@ static UIImage *SymbolImage(NSString *name) {
     if (env[@"JITSI_DEMO_SCREEN_SECONDS"].length > 0) {
         self.autoScreenSeconds = [env[@"JITSI_DEMO_SCREEN_SECONDS"] integerValue];
     }
+    self.autoScreenShareRequested = [env[@"JITSI_DEMO_SCREEN_SHARE"] isEqualToString:@"1"];
     if (env[@"JITSI_DEMO_SHEET"].length > 0) {
         self.sheetAfterJoin = env[@"JITSI_DEMO_SHEET"];
     }
@@ -560,9 +654,15 @@ static UIImage *SymbolImage(NSString *name) {
     UIButton *background = [self chromeButtonWithImage:@"person.crop.rectangle"
                                                 action:@selector(backgroundTapped:)];
     self.backgroundButton = background;
+    // Screen share: `startScreenShare` creates the desktop track, the broadcast picker is how
+    // iOS lets the user feed it frames.
+    self.screenShareButton = [self chromeButtonWithImage:@"rectangle.on.rectangle"
+                                                  action:@selector(shareScreenTapped:)];
+    self.screenShareButton.accessibilityLabel = @"Share screen";
+    self.screenShareButton.accessibilityIdentifier = @"screenShareButton";
 
     UIStackView *trailing =
-        [[UIStackView alloc] initWithArrangedSubviews:@[timer, background, logs, people]];
+        [[UIStackView alloc] initWithArrangedSubviews:@[timer, self.screenShareButton, background, logs, people]];
     trailing.axis = UILayoutConstraintAxisHorizontal;
     trailing.spacing = 8;
     trailing.alignment = UIStackViewAlignmentCenter;
@@ -1413,6 +1513,130 @@ static UIImage *SymbolImage(NSString *name) {
     }];
 }
 
+#pragma mark - Screen share
+
+/// `startScreenShareWithCompletion:` creates the desktop track and attaches it to the room;
+/// the broadcast picker then lets the user feed it ReplayKit frames. Stopping only detaches
+/// the track — the system broadcast must be stopped from its own control, iOS has no API.
+- (void)shareScreenTapped:(id)sender {
+    JitsiSDK *sdk = [JitsiSDK shared];
+    if (!sdk.isJoined) {
+        [self alert:@"Join a room before sharing your screen."];
+        return;
+    }
+    if (self.screenShareTransitioning) { return; }
+
+    if (sdk.isScreenSharing) {
+        [sdk stopScreenShare];
+        [self appendLog:@"screen share stop requested"];
+        [self dismissBroadcastPicker];
+        [self refreshUI];
+        return;
+    }
+
+    // On iOS 27+ the SDK captures with ScreenCaptureKit and presents the system
+    // content-sharing picker from `startScreenShareWithCompletion:`; there is no extension,
+    // no App Group socket, and nothing for this class to present.
+    BOOL systemPicker = sdk.usesSystemScreenSharePicker;
+
+    // lib-jitsi-meet reports every getDisplayMedia failure as "User canceled screen sharing
+    // prompt", so check the native prerequisites here and name the real problem.
+    if (!systemPicker) {
+        NSString *problem = [self screenShareSetupProblem];
+        if (problem.length > 0) {
+            [self appendLog:[NSString stringWithFormat:@"startScreenShare blocked — %@", problem]];
+            [self alert:problem];
+            return;
+        }
+    }
+
+    self.screenShareTransitioning = YES;
+    [self refreshUI];
+    __weak typeof(self) weakSelf = self;
+    [self appendLog:systemPicker ? @"startScreenShare requested (system picker)"
+                                 : @"startScreenShare requested"];
+    [sdk startScreenShareWithCompletion:^(NSError *error) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) { return; }
+        self.screenShareTransitioning = NO;
+        if (error) {
+            [self appendLog:@"lib maps any getDisplayMedia rejection to this error; the "
+                             @"underlying native reason is in the Xcode console."];
+            [self reportFailure:@"startScreenShare" error:error];
+            [self refreshUI];
+            return;
+        }
+        [self appendLog:systemPicker
+            ? @"startScreenShare ok — confirm the system picker; frames follow immediately"
+            : @"startScreenShare ok — desktop track live, waiting for broadcast frames"];
+        [self refreshUI];
+        if (!systemPicker) {
+            [self presentBroadcastPicker];
+        }
+    }];
+}
+
+/// Mirrors `ScreenShareReceiver.start`: the App Group container, the `sockaddr_un` path limit
+/// (104 bytes, simulator containers are far past it) and the embedded extension. Returns nil
+/// when the share can proceed.
+- (nullable NSString *)screenShareSetupProblem {
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSURL *container = [files containerURLForSecurityApplicationGroupIdentifier:kScreenShareAppGroup];
+    if (!container) {
+        return [NSString stringWithFormat:
+            @"App Group %@ is unavailable in this build. Sign the app with a provisioning "
+            @"profile that includes it (builds made with CODE_SIGNING_ALLOWED=NO carry no "
+            @"entitlements), then relaunch.", kScreenShareAppGroup];
+    }
+
+    NSString *socketPath = [[container URLByAppendingPathComponent:kScreenShareSocketFile] path];
+    NSUInteger pathBytes = [socketPath lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (pathBytes >= kMaxScreenShareSocketPath) {
+        return [NSString stringWithFormat:
+            @"The App Group socket path is %lu bytes and the kernel limit is %lu "
+            @"(sockaddr_un.sun_path). Simulator containers are always too long — run the "
+            @"screen-share test on a device.\n%@",
+            (unsigned long)pathBytes, (unsigned long)(kMaxScreenShareSocketPath - 1), socketPath];
+    }
+
+    NSURL *appex = [[[NSBundle mainBundle] builtInPlugInsURL]
+        URLByAppendingPathComponent:@"JitsiBroadcastExtension.appex"];
+    if (!appex || ![files fileExistsAtPath:appex.path]) {
+        return @"JitsiBroadcastExtension.appex is not embedded in this build; run "
+               @"`xcodegen generate` + `pod install` and rebuild.";
+    }
+
+    [self appendLog:[NSString stringWithFormat:@"screen share preflight ok: %@", socketPath]];
+    return nil;
+}
+
+- (void)presentBroadcastPicker {
+    if (self.broadcastPickerController.presentingViewController) { return; }
+    if (self.presentedViewController) {
+        // Another sheet owns the presentation; starting the broadcast from Control Center
+        // still reaches the App Group socket, so this is a hint rather than a failure.
+        [self appendLog:@"broadcast picker skipped: close the open sheet, then tap Share again"];
+        return;
+    }
+    LJMeetBroadcastPickerController *picker = [[LJMeetBroadcastPickerController alloc] init];
+    picker.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        UISheetPresentationController *presentation = picker.sheetPresentationController;
+        presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent];
+        presentation.prefersGrabberVisible = YES;
+    }
+    self.broadcastPickerController = picker;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)dismissBroadcastPicker {
+    LJMeetBroadcastPickerController *picker = self.broadcastPickerController;
+    self.broadcastPickerController = nil;
+    if (picker.presentingViewController) {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
 /// Copies a finished MP4 into Photos so a device run leaves an artifact outside the app
 /// container (the file itself stays in `Library/Caches/`).
 - (void)saveRecordingToPhotos:(NSURL *)url {
@@ -1442,8 +1666,11 @@ static UIImage *SymbolImage(NSString *name) {
     [self resetTiles];
     [self stopMeetingTimer];
     self.recordingTransitioning = NO;
+    self.screenShareTransitioning = NO;
     self.didStartAutoRecord = NO;
     self.didStartAutoScreen = NO;
+    self.didStartAutoScreenShare = NO;
+    [self dismissBroadcastPicker];
     self.previewPreparing = NO;
     self.isPreviewPrepared = NO;
     self.preparedRoom = nil;
@@ -1513,6 +1740,14 @@ static UIImage *SymbolImage(NSString *name) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 [weakSelf startAutoScreenRecording];
+            });
+        }
+        if (self.autoScreenShareRequested && !self.didStartAutoScreenShare) {
+            self.didStartAutoScreenShare = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf shareScreenTapped:nil];
             });
         }
         if (self.audioRouteAfterJoin != JitsiAudioOutputRouteUnknown && !self.didApplyAudioRoute) {
@@ -1602,6 +1837,11 @@ static UIImage *SymbolImage(NSString *name) {
 
 - (void)jitsiDidChangeScreenSharing:(BOOL)sharing {
     [self appendLog:sharing ? @"Screen share started" : @"Screen share stopped"];
+    if (!sharing) {
+        // The broadcast stopped (or the room disposed the track); the instructions sheet has
+        // nothing left to offer.
+        [self dismissBroadcastPicker];
+    }
     [self refreshUI];
 }
 
@@ -1818,6 +2058,14 @@ static UIImage *SymbolImage(NSString *name) {
         ? [UIColor systemRedColor] : [UIColor colorWithWhite:1 alpha:0.16];
     self.screenCaption.text = screenRecording ? @"Stop scr" : @"Screen";
     self.screenButton.enabled = sdk.isJoined && !self.recordingTransitioning;
+
+    BOOL sharing = sdk.isScreenSharing;
+    [self.screenShareButton setImage:SymbolImage(sharing ? @"rectangle.on.rectangle.fill"
+                                                        : @"rectangle.on.rectangle")
+                            forState:UIControlStateNormal];
+    self.screenShareButton.backgroundColor = sharing
+        ? [UIColor systemGreenColor] : [UIColor colorWithWhite:1 alpha:0.16];
+    self.screenShareButton.enabled = sdk.isJoined && !self.screenShareTransitioning;
 
     self.leaveButton.enabled = sdk.isJoined;
 }

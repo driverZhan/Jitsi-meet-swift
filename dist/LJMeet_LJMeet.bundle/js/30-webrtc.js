@@ -241,12 +241,15 @@
     async replaceTrack(track) {
       // Every `conference.addTrack()` after the Jingle session exists lands here, so the
       // native sender must actually be reassigned; a no-op left the bridge with no RTP.
+      // `mid` is what identifies the m-line: the desktop share gets its own m-line and the
+      // sender the shim materialised for it has no native id.
       await Native.call('pc.replaceTrack', {
         pcId: this.__pcId,
         senderId: this.senderId,
         oldTrackId: this.track && this.track.id,
         trackId: track && track.id,
-        kind: (track && track.kind) || this.__kind
+        kind: (track && track.kind) || this.__kind,
+        mid: this.__transceiver ? this.__transceiver.mid : null
       });
       this.track = track || null;
       if (track && this.__transceiver) {
@@ -277,14 +280,43 @@
   class RTCRtpTransceiver {
     constructor(init) {
       init = init || {};
+      this.__pcId = init.pcId || null;
       this.sender = init.sender || null;
       this.receiver = init.receiver || null;
-      this.direction = init.direction || 'sendrecv';
+      this.__direction = init.direction || 'sendrecv';
       this.currentDirection = init.currentDirection || null;
       this.mid = init.mid || null;
       this.stopped = false;
       if (this.sender) {
         this.sender.__transceiver = this;
+      }
+    }
+
+    /**
+     * In a browser `direction` is the preference the sender/answer is built from, and writing
+     * it changes the real transceiver. lib-jitsi-meet relies on that: after attaching the
+     * desktop track it sets `sendrecv`, and the next `createAnswer` has to advertise a sending
+     * m-line. Keeping the value purely in JS left the native m-line inactive, so the answer had
+     * one sending video m-line short and lib's SSRC bookkeeping threw
+     * "undefined is not an object (evaluating 'a[s].ssrcGroups')".
+     */
+    get direction() {
+      return this.__direction;
+    }
+
+    set direction(value) {
+      if (!value || value === this.__direction) {
+        return;
+      }
+      this.__direction = value;
+      // `stopped` is a JS-only marker here: libwebrtc stops a transceiver through `stop()`,
+      // and `setDirection` rejects the stopped value.
+      if (this.__pcId && this.mid && value !== 'stopped') {
+        Native.sync('pc.setTransceiverDirection', {
+          pcId: this.__pcId,
+          mid: this.mid,
+          direction: value
+        });
       }
     }
 
@@ -388,6 +420,7 @@
           transceiver.receiver = receiver;
         } else {
           transceiver = new RTCRtpTransceiver({
+            pcId: this.id,
             receiver,
             direction: 'recvonly',
             currentDirection: 'recvonly',
@@ -517,6 +550,7 @@
           : null;
         if (!transceiver) {
           transceiver = new RTCRtpTransceiver({
+            pcId: this.id,
             receiver: new RTCRtpReceiver(this.id, new MediaStreamTrack({
               id: 'remote-' + (section.mid !== null ? section.mid : id('track')),
               kind: section.kind,
@@ -541,6 +575,12 @@
         if (section.mid !== null) {
           transceiver.mid = section.mid;
         }
+        // `direction` is the local preference (what `createOffer`/`createAnswer` should
+        // propose), so a remote description may only update `currentDirection`. Overwriting
+        // it used to break the second screen-share start: after `removeTrack` the SDP marks
+        // the desktop m-line inactive, the preference was rewritten to `inactive`, and
+        // lib-jitsi-meet's `replaceTrack(null, desktop)` only reuses a transceiver whose
+        // `direction` is still `recvonly` ("no transceiver for old: null" otherwise).
         if (section.direction) {
           transceiver.currentDirection = section.direction;
         }
@@ -549,7 +589,9 @@
 
     /**
      * Locally created transceivers only learn their mid from the description libwebrtc
-     * produced, so adopt it (and the negotiated direction) from the local SDP.
+     * produced, so adopt the mid. The direction line of that description is the *negotiated*
+     * direction, which belongs in `currentDirection`; the preferred `direction` stays as the
+     * library set it (see `__syncTransceiversFromSdp`).
      */
     __assignLocalMids(sdp) {
       for (const section of mediaSections(sdp)) {
@@ -565,7 +607,6 @@
         }
         transceiver.mid = section.mid;
         if (section.direction) {
-          transceiver.direction = section.direction;
           transceiver.currentDirection = section.direction;
         }
       }
@@ -598,6 +639,7 @@
         transceiver.direction = 'sendrecv';
       } else {
         transceiver = new RTCRtpTransceiver({
+          pcId: this.id,
           sender,
           receiver: new RTCRtpReceiver(this.id, new MediaStreamTrack({
             id: id('track'),
@@ -616,7 +658,7 @@
       const receiver = new RTCRtpReceiver(this.id, track);
       if (init && init.direction === 'recvonly') {
         this.__receivers.push(receiver);
-        const transceiver = new RTCRtpTransceiver({ receiver, direction: init.direction });
+        const transceiver = new RTCRtpTransceiver({ pcId: this.id, receiver, direction: init.direction });
         transceiver.__ensureSender(this.id, track.kind);
         this.__transceivers.push(transceiver);
         return transceiver;
@@ -629,6 +671,7 @@
       this.__senders.push(sender);
       this.__receivers.push(receiver);
       const transceiver = new RTCRtpTransceiver({
+        pcId: this.id,
         sender,
         receiver,
         direction: (init && init.direction) || 'sendrecv'

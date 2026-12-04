@@ -9,6 +9,9 @@ import SwiftUI
 ///
 /// Set `ScreenShareConfiguration.extensionBundleIdentifier` to the broadcast upload
 /// extension's bundle id so the picker preselects it.
+///
+/// iOS 27 and later do not use this view: `ScreenShareConfiguration.usesSystemContentPicker`
+/// is then true and `startScreenShare` presents the system content-sharing picker itself.
 public struct ScreenShareBroadcastPicker: UIViewRepresentable {
     public init() {}
 

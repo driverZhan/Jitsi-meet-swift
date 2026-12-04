@@ -670,7 +670,7 @@ xcodebuild test -scheme JitsiMeetSDK-Package -destination 'platform=iOS Simulato
 
 `Frameworks/WebRTC.xcframework` 是随包提交的二进制依赖，缺失时 manifest 解析直接失败（见第 8 节）。
 
-`check-js-shims.swift` 做四件事：加载全部 shim 并跑 49 条行为断言（DOM/XML、Strophe 的 `:scope`
+`check-js-shims.swift` 做这几件事：加载全部 shim 并跑 53 条行为断言（DOM/XML、Strophe 的 `:scope`
 查询、XML 大小写保留、WebSocket、XHR、fetch、RTCPeerConnection、getUserMedia、`new MediaStream(tracks)`、
 navigator 身份、localStorage、crypto、setTimeout→native、Blob/URL、polls/举手/token 刷新方法表、
 身份 presence 能否在 join 前写入 room 的 presence map），
@@ -680,7 +680,10 @@ navigator 身份、localStorage、crypto、setTimeout→native、Blob/URL、poll
 `JitsiConference`，核对 facade 解引用的每个 lib 成员是否存在；再核对 facade 里每个 `on('EVENT_NAME')`
 都在 lib 的事件枚举中；最后交叉核对两张表——`JSMeetingEngine.swift` 里 `invoke("x.y")` 的每个方法都必须
 存在于 `__sdkMethods()`，reducer 里每个 `case "name"` 都必须由 facade 真正 `emit` 过。名字对不上在 JS 侧
-只会变成运行时 rejection 或被静默跳过的监听器，所以把它们都变成 FAIL。另有一条走完整 facade 路径的
+只会变成运行时 rejection 或被静默跳过的监听器，所以把它们都变成 FAIL。还会交叉核对原生桥的三张表：
+shim 里 `Native.call` / `Native.callSync` / `Native.sync` 用到的每个方法，必须在 Swift 模块的
+`call` / `syncResult` / `sync` 里有对应分支——`pc.replaceTrack` 曾经只写在 `sync` 里而 shim 在 await，
+于是共享桌面时每次都收到 `unsupported("pc.replaceTrack")`。另有一条走完整 facade 路径的
 异步检查：用假的 `JitsiConnection` 跑 `connection.connect` + `conference.join(userInfo)`，断言房间上
 依次写入了 `nick`、`avatar-url`、`email` 和 `jitsi_participant_*`，再触发 facade 注册的两个
 presence 命令监听器，断言 `participantAvatarChanged` / `participantEmailChanged` 带着参与者 id 和值
@@ -888,6 +891,17 @@ STUN/TURN，`iceTransportPolicy: .relay` 可强制走 TURN。音频/视频中断
 `ScreenShareReceiver`，再由 `WebRTCBackend` 转成 `RTCVideoFrame` 送进 `RTCVideoSource`。
 模板在 `Templates/JitsiBroadcastExtension/`，App Group id 由
 `ScreenShareConfiguration.appGroupIdentifier` 统一配置（第 10 节）。
+
+iOS 27 起这条链路换成 ScreenCaptureKit：`SCContentSharingPicker` 由 SDK 在
+`startScreenShare` 里直接 `present()`，采集在本进程的 `SCStream` 里完成，不再需要广播扩展、
+App Group 和 picker 视图；宿主通过 `ScreenShareConfiguration.usesSystemContentPicker`
+（ObjC 侧 `usesSystemScreenSharePicker`）判断，为真时不要自己弹广播面板。该路径只在
+**用 Xcode 27 + iOS 27 SDK 构建的真机切片**里存在（ScreenCaptureKit 在 iOS 上是 device-only，
+且模拟器 SDK 没有该框架），Xcode 26 打出的包在 iOS 27 上仍走 ReplayKit 扩展。
+宿主需要在 Info.plist 加 `NSScreenCaptureUsageDescription`，想让共享在后台继续还要加
+`UIBackgroundModes: screen-capture`。`startScreenShare` 要在前台、由用户操作触发——它会立刻
+弹系统面板；用户取消时轨道已经建好但没有帧，与广播扩展路径一致，结束共享仍走
+`stopScreenShare`。
 
 尚未接通（明确 `unimplemented`，不会静默降级）：
 * **E2EE**：需要 `createEncodedStreams`（编码帧变换器）+ `crypto.subtle`（CryptoKit 后端）+ Worker 桥。
@@ -1188,7 +1202,8 @@ AV moderation 开关，属于权威信号。
    `PBXCopyFilesBuildPhase`（`dstSubfolderSpec = 10`）与 CodeSignOnCopy。二进制 SPM 包里
    `WebRTC` 是独立的 binary target，SwiftPM 自动 embed 并签名。
 
-屏幕共享还需要宿主工程的两件事（缺了也能编译，只是共享轨道没有帧）：
+屏幕共享还需要宿主工程的两件事（缺了也能编译，只是共享轨道没有帧）。这两条只适用于
+iOS 26 及更早，以及用 Xcode 26 打出的包：
 
 1. 新建 **Broadcast Upload Extension**，把 `Templates/JitsiBroadcastExtension/SampleHandler.swift`
    和 `Info.plist` 拷过去，extension 的 `NSExtensionPointIdentifier` 是
@@ -1197,6 +1212,12 @@ AV moderation 开关，属于权威信号。
    `ScreenShareConfiguration.appGroupIdentifier`（示例是 `group.com.jitsi.meetsdk`），
    再把 extension 的 bundle id 赋给 `ScreenShareConfiguration.extensionBundleIdentifier`，
    否则 `RPSystemBroadcastPickerView` 不会列出扩展。
+
+iOS 27 起（用 Xcode 27 构建的设备切片）不需要扩展和 App Group：SDK 自己弹系统内容共享
+选择器，宿主只加 `NSScreenCaptureUsageDescription`，需要后台共享再声明
+`UIBackgroundModes` 的 `screen-capture`。判断依据是
+`ScreenShareConfiguration.usesSystemContentPicker`（ObjC：`JitsiSDK.usesSystemScreenSharePicker`），
+为真时不要展示自己的广播按钮/面板。
 
 模拟器 slice 只有 arm64（WebRTC 有 x86_64，我们的模块没有），命令行构建模拟器要加
 `ARCHS=arm64 ONLY_ACTIVE_ARCH=NO`；Apple Silicon 上从 Xcode 直接 Run 到模拟器不受影响。
@@ -1302,6 +1323,24 @@ Window → Devices and Simulators 等 “Preparing” 结束 → 重启 iPhone �
   `capture()` 在入会前注册轨道，`pc.addTrack` 同步返回 `senderId`，每个 transceiver 都有占位 sender，
   `replaceTrack` 走到 native 的 `sender.track = track`。`check-js-shims.swift` 里
   “replaceTrack reaches native with the sender id”“remote m-lines expose a sender”两条断言守着它。
+  另外这条路径的 native 处理器必须放在 `MediaModule.call`（shim 在 `await`），不能放在 `sync`：
+  放错位置时请求落到 `default`，lib 把 `unsupported("pc.replaceTrack")` 原样报成
+  “Server reported: …”，共享桌面和任何入会后 `addTrack` 都会失败。
+* **桌面共享是第二条 video m-line，要靠 `direction` + `mid` 定位**：`conference.addTrack(desktopTrack)` 在
+  `JingleSessionPC.addTrackToPc` 里会往会话 SDP munging 一条 recvonly 的 video m-line，然后
+  `replaceTrack(null, desktop)`，且只复用 `direction === 'recvonly' && currentDirection === 'inactive'` 的
+  transceiver。shim 原来把 remote description 的方向同时写进 `direction` 和 `currentDirection`，停止共享后
+  那条 m-line 的偏好方向被改写成 `inactive`，第二次共享就报
+  `Replace track failed - no transceiver for old: null`；第一条 m-line 的 sender 还可能落到别的
+  transceiver 上，远端看不到画面。现在 remote description 只更新 `currentDirection`，`direction` 只由本地
+  描述和库自己设置；sender 没有 native id 时 `pc.replaceTrack` 带上 `mid`，native 按
+  `RTCRtpTransceiver.mid` 精确选中 m-line。还有一半必须落到 native：`direction` 是浏览器 transceiver 的
+  真实属性，lib 在挂上桌面轨道后写 `sendrecv`，如果只改 JS 字段，native 那条 m-line 仍是 recvonly，
+  `createAnswer` 出来的发送 m-line 少一条，lib 的 `_processAndExtractSourceInfo` 就会在
+  `a[s].ssrcGroups` 上抛 “undefined is not an object”。所以 `direction` 的 setter 会同步
+  `pc.setTransceiverDirection`（按 mid 调 `setDirection:error:`）。“negotiated answer keeps the preferred
+  direction”“stopped share keeps its spare transceiver reusable”“replaceTrack names the m-line without a
+  native sender id”“transceiver direction changes reach the m-line”四条断言守着它。
 * **`simctl spawn defaults` 改不到 app 容器里的 `@AppStorage`**（iOS 17+ runtime）：容器 plist 与
   `defaults` 读写的是两份域。要脚本化启动就用 demo 的 `JITSI_DEMO_*` 环境变量（见 4.5）。
 * **模拟器多人音频偶发 `AURemoteIO ... Initialize: RPC timeout. Apparently deadlocked`**：这是
@@ -1583,7 +1622,7 @@ DemoObjC 控制条上的 Record 按钮走的就是后者；`JITSI_DEMO_RECORD_SE
   固定字符串 trace（`idevicesyslog` / `devicectl --console` 都能读，`Logger` 走统一日志，
   真机采集需要 root）。
 
-验证口径：`swift Scripts/check-js-shims.swift` 现在 7 个脚本、49 条行为断言；改动门面或
+验证口径：`swift Scripts/check-js-shims.swift` 现在 7 个脚本、53 条行为断言；改动门面或
 shim 后先跑它，再跑 `./Scripts/build-xcframework.sh`。
 
 ### 12.6 屏幕录制（WYSIWYG）

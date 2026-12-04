@@ -77,8 +77,15 @@ public protocol PeerConnectionHandle: AnyObject {
     func addTrack(_ trackID: TrackID, streamID: String, capture: Bool) -> String?
     func removeTrack(_ trackID: TrackID)
     /// W3C `RTCRtpSender.replaceTrack`. `senderID` is nil for senders the shim materialised
-    /// from a remote m-line; `trackID` is nil when the track is being detached.
-    func replaceTrack(senderID: String?, oldTrackID: TrackID?, trackID: TrackID?, kind: String?)
+    /// from a remote m-line; `mid` names that m-line so the native transceiver can be picked
+    /// exactly (several video m-lines can all have a track-less sender, and lib-jitsi-meet
+    /// adds the desktop share onto one of them). `trackID` is nil when the track is detached.
+    func replaceTrack(
+        senderID: String?, oldTrackID: TrackID?, trackID: TrackID?, kind: String?, mid: String?)
+    /// W3C `RTCRtpTransceiver.direction`. The shim mirrors lib-jitsi-meet's writes here: after
+    /// the desktop share is attached the library asks for `sendrecv`, and only the native
+    /// transceiver can make the next answer advertise a sending m-line.
+    func setTransceiverDirection(mid: String, direction: String)
     func openDataChannel(label: String, kind: DataChannelKind)
     func send(_ text: String, onChannel label: String)
     func close()
@@ -266,7 +273,10 @@ private final class ClosedPeerConnection: PeerConnectionHandle {
     }
 
     func removeTrack(_: TrackID) {}
-    func replaceTrack(senderID _: String?, oldTrackID _: TrackID?, trackID _: TrackID?, kind _: String?) {}
+    func replaceTrack(
+        senderID _: String?, oldTrackID _: TrackID?, trackID _: TrackID?, kind _: String?, mid _: String?
+    ) {}
+    func setTransceiverDirection(mid _: String, direction _: String) {}
     func openDataChannel(label _: String, kind _: DataChannelKind) {}
     func send(_: String, onChannel _: String) {}
     func close() {}

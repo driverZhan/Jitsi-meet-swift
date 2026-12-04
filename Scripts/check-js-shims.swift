@@ -129,7 +129,11 @@ let assertions: [(String, String)] = [
     ("local raise hand facade", "__sdkMethods().indexOf('conference.raiseHand') >= 0"),
     ("prepare-before-join facade", "__sdkMethods().indexOf('conference.prepare') >= 0 && __sdkMethods().indexOf('conference.join') >= 0"),
     ("remote m-lines expose a sender", "(function () { const pc = new RTCPeerConnection({ iceServers: [] }); pc.__syncTransceiversFromSdp('v=0\\r\\nm=audio 9 UDP/TLS/RTP/SAVPF 111\\r\\na=mid:0\\r\\na=recvonly\\r\\n'); const transceiver = pc.getTransceivers()[0]; return !!transceiver && !!transceiver.sender && transceiver.sender.track === null; })()"),
+    ("negotiated answer keeps the preferred direction", "(function () { const pc = new RTCPeerConnection({ iceServers: [] }); pc.__syncTransceiversFromSdp('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:1\\r\\na=sendrecv\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=recvonly\\r\\n'); pc.__assignLocalMids('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:1\\r\\na=sendrecv\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=inactive\\r\\n'); const spare = pc.getTransceivers().find(function (t) { return t.receiver.track.kind === 'video' && t.direction === 'recvonly' && t.currentDirection === 'inactive' && !t.stopped; }); return !!spare && spare.mid === '2'; })()"),
+    ("stopped share keeps its spare transceiver reusable", "(function () { const pc = new RTCPeerConnection({ iceServers: [] }); pc.__syncTransceiversFromSdp('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=recvonly\\r\\n'); pc.__assignLocalMids('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=inactive\\r\\n'); const transceiver = pc.getTransceivers()[0]; pc.__syncTransceiversFromSdp('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=inactive\\r\\n'); pc.__assignLocalMids('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=inactive\\r\\n'); return transceiver.direction === 'recvonly' && transceiver.currentDirection === 'inactive' && !transceiver.stopped; })()"),
     ("replaceTrack reaches native with the sender id", "(function () { const pc = new RTCPeerConnection({ iceServers: [] }); const first = new MediaStreamTrack({ id: 'a1', kind: 'audio' }); const sender = pc.addTrack(first, new MediaStream({ id: 's1' })); const second = new MediaStreamTrack({ id: 'a2', kind: 'audio' }); sender.replaceTrack(second); const call = __nativeCalls.filter(function (c) { return c.method === 'pc.replaceTrack'; }).pop(); return !!call && call.args.senderId === 'sender-1' && call.args.oldTrackId === 'a1' && call.args.trackId === 'a2' && call.args.kind === 'audio'; })()"),
+    ("replaceTrack names the m-line without a native sender id", "(function () { const pc = new RTCPeerConnection({ iceServers: [] }); pc.__syncTransceiversFromSdp('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=recvonly\\r\\n'); const transceiver = pc.getTransceivers()[0]; const desktop = new MediaStreamTrack({ id: 'd1', kind: 'video' }); transceiver.sender.replaceTrack(desktop); const call = __nativeCalls.filter(function (c) { return c.method === 'pc.replaceTrack'; }).pop(); return !!call && call.args.mid === '2' && call.args.senderId === null && call.args.trackId === 'd1'; })()"),
+    ("transceiver direction changes reach the m-line", "(function () { const pc = new RTCPeerConnection({ iceServers: [] }); pc.__syncTransceiversFromSdp('v=0\\r\\nm=video 9 UDP/TLS/RTP/SAVPF 96\\r\\na=mid:2\\r\\na=recvonly\\r\\n'); const transceiver = pc.getTransceivers()[0]; transceiver.direction = 'sendrecv'; const call = __nativeCalls.filter(function (c) { return c.method === 'pc.setTransceiverDirection'; }).pop(); return !!call && call.args.mid === '2' && call.args.direction === 'sendrecv' && transceiver.direction === 'sendrecv'; })()"),
     ("dropping a stream frees the native peers", "(function () { globalThis.__closeAllPeerConnections(); const a = new RTCPeerConnection({ iceServers: [] }); const b = new RTCPeerConnection({ iceServers: [] }); const before = __nativeCalls.filter(function (c) { return c.method === 'pc.close'; }).length; globalThis.__closeAllPeerConnections(); const closed = __nativeCalls.filter(function (c) { return c.method === 'pc.close'; }).length - before; return closed === 2 && a.signalingState === 'closed' && b.signalingState === 'closed'; })()"),
     ("identity presence is staged before join", "(function () { const connection = new JitsiMeetJS.JitsiConnection('app', 'key', { serviceUrl: 'wss://meet.jitsi/xmpp-websocket', hosts: { domain: 'meet.jitsi', muc: 'muc.meet.jitsi' } }); const conference = connection.initJitsiConference('uinfo', {}); conference.setDisplayName('Ada'); conference.sendCommand('avatar-url', { value: 'https://example.test/a.png' }); conference.sendCommand('email', { value: 'ada@example.test' }); conference.setLocalParticipantProperty('phone', '123'); const nodes = conference.room.presMap.nodes; const has = function (name, value) { return nodes.some(function (node) { return node.tagName === name && node.value === value; }); }; return has('nick', 'Ada') && has('avatar-url', 'https://example.test/a.png') && has('email', 'ada@example.test') && has('jitsi_participant_phone', '123'); })()"),
     ("breakout room facade", "(function () { const names = ['breakoutRoomsState', 'createBreakoutRoom', 'renameBreakoutRoom', 'removeBreakoutRoom', 'sendParticipantToBreakoutRoom', 'switch']; return names.every(function (name) { return __sdkMethods().indexOf('conference.' + name) >= 0; }); })()"),
@@ -2098,6 +2102,105 @@ if lifecycleProbe == "ok" {
 } else {
     failures.append("lifecycle probe")
     print("FAIL lifecycle probe -> \(lifecycleProbe)")
+}
+
+// Bridge-contract check: the shims split the native surface into `Native.call` (awaitable),
+// `Native.callSync` (`syncResult`) and `Native.sync` (fire-and-forget), and the Swift modules
+// answer them from `call`, `syncResult` and `sync`. `pc.replaceTrack` was answered from `sync`
+// while the shim awaited it, so every post-join `conference.addTrack` (screen sharing included)
+// rejected with `unsupported("pc.replaceTrack")`. A mismatch is invisible until a device walks
+// that path, so the two tables are compared here instead.
+let runtimeRoot = jsFolder
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+
+/// Extracts the quoted method names a `switch` inside `func <function>(` dispatches.
+func bridgeCases(in source: String, function: String) -> Set<String> {
+    var cases = Set<String>()
+    let marker = "func \(function)("
+    guard let quoted = try? NSRegularExpression(pattern: "\"([a-zA-Z][a-zA-Z0-9]*\\.[a-zA-Z0-9.]+)\"") else {
+        return cases
+    }
+    var cursor = source.startIndex
+    while let range = source.range(of: marker, range: cursor..<source.endIndex) {
+        cursor = range.upperBound
+        guard let open = source[range.upperBound...].firstIndex(of: "{") else { break }
+        var depth = 0
+        var index = open
+        var close = source.endIndex
+        while index < source.endIndex {
+            if source[index] == "{" {
+                depth += 1
+            } else if source[index] == "}" {
+                depth -= 1
+                if depth == 0 {
+                    close = index
+                    break
+                }
+            }
+            index = source.index(after: index)
+        }
+        for rawLine in source[open..<close].split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            // `if method == "x"` / `guard method == "x"` answer syncResult too.
+            guard line.hasPrefix("case ") || line.hasPrefix("if method ==") || line.hasPrefix("guard method ==")
+            else { continue }
+            let matches = quoted.matches(in: line, range: NSRange(location: 0, length: (line as NSString).length))
+            for match in matches {
+                if let name = Range(match.range(at: 1), in: line) {
+                    cases.insert(String(line[name]))
+                }
+            }
+        }
+    }
+    return cases
+}
+
+var swiftCalls = Set<String>()
+var swiftSyncResults = Set<String>()
+var swiftSyncs = Set<String>()
+if let walker = FileManager.default.enumerator(atPath: runtimeRoot.path) {
+    for case let path as String in walker where path.hasSuffix(".swift") {
+        guard let source = try? String(contentsOf: runtimeRoot.appendingPathComponent(path), encoding: .utf8),
+              source.contains(": NativeModule") else { continue }
+        swiftCalls.formUnion(bridgeCases(in: source, function: "call"))
+        swiftSyncResults.formUnion(bridgeCases(in: source, function: "syncResult"))
+        swiftSyncs.formUnion(bridgeCases(in: source, function: "sync"))
+    }
+}
+
+var jsCalls = Set<String>()
+var jsSyncResults = Set<String>()
+var jsSyncs = Set<String>()
+let bridgeCall = try! NSRegularExpression(pattern: "Native\\.(call|callSync|sync)\\('([a-zA-Z0-9._]+)'")
+for name in scripts where name != "99-lib-jitsi-meet.bundle.js" {
+    guard let source = try? String(contentsOf: jsFolder.appendingPathComponent(name), encoding: .utf8) else { continue }
+    let matches = bridgeCall.matches(in: source, range: NSRange(location: 0, length: (source as NSString).length))
+    for match in matches {
+        guard let kind = Range(match.range(at: 1), in: source),
+              let method = Range(match.range(at: 2), in: source) else { continue }
+        switch String(source[kind]) {
+        case "call": jsCalls.insert(String(source[method]))
+        case "callSync": jsSyncResults.insert(String(source[method]))
+        default: jsSyncs.insert(String(source[method]))
+        }
+    }
+}
+
+let unhandledCalls = jsCalls.subtracting(swiftCalls).sorted()
+// `worker.*` is deliberately unimplemented (phase 4: E2EE), and `media.capabilities` is
+// optional: `30-webrtc.js` falls back to a static codec list when nothing answers.
+let optionalSyncResults: Set<String> = ["worker.bootstrap", "media.capabilities"]
+let unhandledSyncResults = jsSyncResults.subtracting(swiftSyncResults).subtracting(optionalSyncResults).sorted()
+let unhandledSyncs = jsSyncs.subtracting(swiftSyncs).sorted()
+if unhandledCalls.isEmpty && unhandledSyncResults.isEmpty && unhandledSyncs.isEmpty {
+    print("ok   \(jsCalls.count + jsSyncResults.count + jsSyncs.count) native methods answer from the matching bridge")
+} else {
+    failures.append("bridge contract")
+    print("FAIL bridge contract — JS awaits methods the native modules do not answer:")
+    if !unhandledCalls.isEmpty { print("     Native.call: \(unhandledCalls)") }
+    if !unhandledSyncResults.isEmpty { print("     Native.callSync: \(unhandledSyncResults)") }
+    if !unhandledSyncs.isEmpty { print("     Native.sync: \(unhandledSyncs)") }
 }
 
 if loadErrors.isEmpty && failures.isEmpty {

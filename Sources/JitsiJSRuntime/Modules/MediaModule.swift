@@ -118,6 +118,21 @@ final class MediaModule: NativeModule, @unchecked Sendable {
                     reply(.failure(error))
                 }
             }
+        // lib-jitsi-meet swaps the track on an existing sender after the session is up
+        // (every `conference.addTrack` after join, and every desktop share, takes this path).
+        // The shim awaits this call, so it has to live in `call`: with the handler parked in
+        // `sync` the request fell through to `default` and every replace rejected with
+        // `unsupported("pc.replaceTrack")`, which is what lib surfaced as
+        // "Server reported: …" for screen sharing.
+        case "pc.replaceTrack":
+            guard let peer = peer(args["pcId"]) else { return reply(.failure(noPeer)) }
+            peer.replaceTrack(
+                senderID: args["senderId"]?.stringValue,
+                oldTrackID: args["oldTrackId"]?.stringValue,
+                trackID: args["trackId"]?.stringValue,
+                kind: args["kind"]?.stringValue,
+                mid: args["mid"]?.stringValue)
+            reply(.success(.bool(true)))
         case "pc.setEncodingParameters":
             guard let peer = peer(args["pcId"]) else { return reply(.failure(noPeer)) }
             let encodings = args["encodings"]?.arrayValue ?? []
@@ -203,16 +218,15 @@ final class MediaModule: NativeModule, @unchecked Sendable {
             if let peer = peer(args["pcId"]), let trackID = args["trackId"]?.stringValue {
                 peer.removeTrack(trackID)
             }
-        case "pc.replaceTrack":
-            // lib-jitsi-meet swaps the track on an existing sender after the session is up
-            // (every `conference.addTrack`, screen share, and P2P source change takes this
-            // path), so ignoring it left the native sender permanently empty.
-            guard let peer = peer(args["pcId"]) else { return }
-            peer.replaceTrack(
-                senderID: args["senderId"]?.stringValue,
-                oldTrackID: args["oldTrackId"]?.stringValue,
-                trackID: args["trackId"]?.stringValue,
-                kind: args["kind"]?.stringValue)
+        case "pc.setTransceiverDirection":
+            // The shim mirrors lib-jitsi-meet's `transceiver.direction` writes: attaching the
+            // desktop track sets `sendrecv`, and without this the answer keeps the m-line
+            // inactive, which breaks lib's SSRC bookkeeping in `createAnswer`.
+            if let peer = peer(args["pcId"]),
+               let mid = args["mid"]?.stringValue,
+               let direction = args["direction"]?.stringValue {
+                peer.setTransceiverDirection(mid: mid, direction: direction)
+            }
         case "pc.createDataChannel":
             let label = args["label"]?.stringValue ?? "MessageChannel"
             peer(args["pcId"])?.openDataChannel(label: label, kind: label == "MessageChannel" ? .bridge : .colibri)

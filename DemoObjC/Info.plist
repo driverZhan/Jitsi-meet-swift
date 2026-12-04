@@ -24,6 +24,8 @@
 	<string>Camera access is required to join a meeting.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Microphone access is required to join a meeting.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Screen sharing sends your display to the other meeting participants.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Finished recordings are saved to Photos.</string>
 	<key>UIApplicationSceneManifest</key>
