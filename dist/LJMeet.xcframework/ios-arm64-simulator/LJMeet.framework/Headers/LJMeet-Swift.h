@@ -701,6 +701,10 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// TURN relay probe. Each server dictionary supports <code>urls</code> (string or array),
 /// <code>username</code> and <code>credential</code>.
 - (void)runPreCallTestWithIceServers:(NSArray<NSDictionary<NSString *, id> *> * _Nonnull)iceServers completion:(void (^ _Nonnull)(NSDictionary<NSString *, id> * _Nullable, NSError * _Nullable))completion;
+/// True when sharing runs through ScreenCaptureKit and the SDK presents the system
+/// content-sharing picker itself (iOS 27 and later). The host must not present its own
+/// broadcast picker or App Group preflight in that case.
+@property (nonatomic, readonly) BOOL usesSystemScreenSharePicker;
 - (void)startScreenShareWithCompletion:(void (^ _Nonnull)(NSError * _Nullable))completion;
 - (void)stopScreenShare;
 - (void)sendChat:(NSString * _Nonnull)text completion:(void (^ _Nonnull)(NSError * _Nullable))completion;
