@@ -328,6 +328,8 @@ public final class ScreenShareBroadcastSender {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var fd: Int32 = -1
     private var lastConnectAttempt: TimeInterval = 0
+    private let stateLock = NSLock()
+    private var isSending = false
 
     /// Fails when the App Group is not configured on the extension target.
     public init?(
@@ -340,8 +342,26 @@ public final class ScreenShareBroadcastSender {
         path = container.appendingPathComponent(socketFileName).path
     }
 
+    /// At most one frame is in flight. The host drains the socket only while it is running,
+    /// so queueing every ReplayKit buffer here would pile multi-megabyte frames up inside the
+    /// extension (which iOS then kills) whenever the app is backgrounded or briefly slower
+    /// than the capture. Dropping the newer frame keeps the broadcast alive; the next frame
+    /// after the receiver catches up goes through untouched.
     public func send(pixelBuffer: CVPixelBuffer, timestampUs: Int64, rotation: VideoRotation = .none) {
+        stateLock.lock()
+        guard !isSending else {
+            stateLock.unlock()
+            return
+        }
+        isSending = true
+        stateLock.unlock()
+
         queue.async { [self] in
+            defer {
+                stateLock.lock()
+                isSending = false
+                stateLock.unlock()
+            }
             guard isConnected || connect() else { return }
             guard let frame = bgraBuffer(from: pixelBuffer) else { return }
             CVPixelBufferLockBaseAddress(frame, .readOnly)
@@ -407,6 +427,13 @@ public final class ScreenShareBroadcastSender {
             return false
         }
         fd = candidate
+        // A suspended host stops draining the socket. Without a send timeout the blocking
+        // `write` below would never return and the extension would hold the frame forever;
+        // with it the write fails, the connection is dropped and the next frame reconnects.
+        var timeout = timeval(tv_sec: 0, tv_usec: 500_000)
+        setsockopt(
+            candidate, SOL_SOCKET, SO_SNDTIMEO,
+            &timeout, socklen_t(MemoryLayout<timeval>.size))
         return true
     }
 

@@ -30,6 +30,10 @@
 	<string>The meeting demo uses the local network to connect peer-to-peer media and to reach your self-hosted server.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>The meeting demo saves local meeting recordings to your photo library.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>

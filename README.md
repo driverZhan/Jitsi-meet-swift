@@ -1202,7 +1202,7 @@ AV moderation 开关，属于权威信号。
    `PBXCopyFilesBuildPhase`（`dstSubfolderSpec = 10`）与 CodeSignOnCopy。二进制 SPM 包里
    `WebRTC` 是独立的 binary target，SwiftPM 自动 embed 并签名。
 
-屏幕共享还需要宿主工程的两件事（缺了也能编译，只是共享轨道没有帧）。这两条只适用于
+屏幕共享还需要宿主工程的三件事（缺了也能编译，只是共享轨道没有帧）。这三条只适用于
 iOS 26 及更早，以及用 Xcode 26 打出的包：
 
 1. 新建 **Broadcast Upload Extension**，把 `Templates/JitsiBroadcastExtension/SampleHandler.swift`
@@ -1212,6 +1212,11 @@ iOS 26 及更早，以及用 Xcode 26 打出的包：
    `ScreenShareConfiguration.appGroupIdentifier`（示例是 `group.com.jitsi.meetsdk`），
    再把 extension 的 bundle id 赋给 `ScreenShareConfiguration.extensionBundleIdentifier`，
    否则 `RPSystemBroadcastPickerView` 不会列出扩展。
+3. 主 app 的 `UIBackgroundModes` 里要有 `audio`（通话类 App 本来就需要）。帧是扩展通过
+   App Group 里的 socket 送进主 app 的，主 app 一进后台被挂起就没人读 socket，远端画面会
+   停在最后一帧；`audio` 后台模式配合通话期间一直活着的 `AVAudioSession` 让主 app 继续
+   运行，共享才不会断。`Demo/Info.plist` 已带上这一项；`screen-capture` 是 iOS 27
+   ScreenCaptureKit 路径的后台声明，对广播扩展这条链路不起作用。
 
 iOS 27 起（用 Xcode 27 构建的设备切片）不需要扩展和 App Group：SDK 自己弹系统内容共享
 选择器，宿主只加 `NSScreenCaptureUsageDescription`，需要后台共享再声明
@@ -1235,6 +1240,8 @@ iOS 27 起（用 Xcode 27 构建的设备切片）不需要扩展和 App Group�
 * [ ] 主持人踢人 / 强制静音：目标端收到事件，发起端拿到 IQ 结果
 * [ ] 主持人控制：结束会议、加锁后非主持人被拒、转让/收回主持人、设置主题同步到各端
 * [ ] 屏幕共享：系统广播选择器里出现扩展，远端看到桌面，停止后轨道被移除
+* [ ] 后台共享：共享中切到桌面/别的 App 再回前台，远端画面全程不冻住——主 app 的
+      `UIBackgroundModes` 少了 `audio` 时，这里会停在最后一帧
 * [ ] 聊天收发、举手、（有 Jibri 时）`toggleRecording`
 * [ ] 切后台/锁屏后音频是否继续（`AVAudioSession` 是 `.playAndRecord`）
 * [ ] 挂断回到首屏再次入会，engine 不残留、不串流

@@ -467,6 +467,11 @@ JitsiSDK.shared.preferredAudioOutput = JitsiAudioOutputRouteReceiver;  // 默认
 （`appGroupIdentifier`、`extensionBundleIdentifier`），模板见
 `Templates/JitsiBroadcastExtension/`；只有 ObjC 门面时请通过 bridging 或小段 Swift 配置。
 
+主 app 的 `UIBackgroundModes` 还需要 `audio`：共享帧由扩展经 App Group socket 送进主 app，
+主 app 进后台被挂起就停止读 socket，远端画面会停在最后一帧（`audio` 后台模式配合通话期间
+一直活着的 `AVAudioSession` 让主 app 继续运行）。`screen-capture` 只用于下面的 iOS 27
+ScreenCaptureKit 路径，对广播扩展这条链路不起作用。
+
 iOS 27 起，用 Xcode 27 构建的设备切片改走 ScreenCaptureKit：`startScreenShare` 内部直接
 `present()` 系统内容共享选择器，采集在本进程完成，不需要扩展、App Group 或
 `RPSystemBroadcastPickerView`。此时 `JitsiSDK.usesSystemScreenSharePicker`

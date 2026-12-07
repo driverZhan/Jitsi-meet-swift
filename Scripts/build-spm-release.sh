@@ -15,7 +15,7 @@ SPM=spm
 MANIFEST="$SPM/Package.swift"
 ZIP_NAME=LJMeet.xcframework.zip
 ZIP="$DIST/$ZIP_NAME"
-TAG="${SPM_TAG:-1.0.12}"
+TAG="${SPM_TAG:-1.0.13}"
 RELEASE_REPO="${SPM_RELEASE_REPO:-https://github.com/driverZhan/LJMeet}"
 
 [ -d "$DIST/LJMeet.xcframework" ] || { echo "error: run build-xcframework.sh first" >&2; exit 1; }
@@ -26,26 +26,16 @@ rm -f "$ZIP"
 ( cd "$DIST" && zip -qry "$ZIP_NAME" LJMeet.xcframework -x '*.DS_Store' )
 LJMEET_SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
 
-# The WebRTC binary is fetched from Jitsi's official release; recompute its checksum so a
-# version bump is caught here instead of at the consumer's first `swift build`.
-WEBRTC_URL="https://github.com/jitsi/webrtc/releases/download/v155.0.1/WebRTC.xcframework.zip"
-WEBRTC_SHA=$(curl -sL --fail --max-time 600 "$WEBRTC_URL" | shasum -a 256 | awk '{print $1}')
-[ -n "$WEBRTC_SHA" ] || { echo "error: could not checksum WebRTC release" >&2; exit 1; }
-
-python3 - "$MANIFEST" "$LJMEET_SHA" "$WEBRTC_SHA" "$TAG" "$RELEASE_REPO" <<'PY'
+# The WebRTC binary target is left untouched: its URL and checksum are pinned to Jitsi's
+# official release in Package.swift, so this script never fetches or verifies it.
+python3 - "$MANIFEST" "$LJMEET_SHA" "$TAG" "$RELEASE_REPO" <<'PY'
 import pathlib, re, sys
 path = pathlib.Path(sys.argv[1])
-ljmeet_sha, webrtc_sha, tag, repo = sys.argv[2:6]
+ljmeet_sha, tag, repo = sys.argv[2:5]
 text = path.read_text()
 text = re.sub(
     r'(name: "LJMeetBinary",\n\s+url: ")[^"]+(",\n\s+checksum: ")[0-9a-f]+(")',
     lambda m: m.group(1) + f"{repo}/releases/download/{tag}/LJMeet.xcframework.zip" + m.group(2) + ljmeet_sha + m.group(3),
-    text,
-)
-# Only the checksum changes for WebRTC; its URL is pinned to the official release above.
-text = re.sub(
-    r'(releases/download/v155\.0\.1/WebRTC\.xcframework\.zip",\n\s+checksum: ")[0-9a-f]+(")',
-    lambda m: m.group(1) + webrtc_sha + m.group(2),
     text,
 )
 path.write_text(text)
@@ -62,6 +52,5 @@ echo
 echo "binary SPM package refreshed:"
 printf '  %-32s %s\n' "$ZIP" "$(du -sh "$ZIP" | cut -f1)"
 printf '  %-32s %s\n' 'LJMeet checksum' "$LJMEET_SHA"
-printf '  %-32s %s\n' 'WebRTC checksum' "$WEBRTC_SHA"
 echo
 echo "next: push spm/ to its release repo at tag $TAG and attach $ZIP to the tag"
