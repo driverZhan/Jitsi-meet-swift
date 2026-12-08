@@ -10,22 +10,45 @@ import UIKit
 /// What the screen recorder writes.
 public struct ScreenRecordingConfiguration: Sendable {
     public var outputURL: URL
+    /// The preset `frameRate`, `videoBitrate` and `codec` were derived from.
+    public var quality: RecordingQuality
     /// Video is throttled to this rate; ReplayKit delivers display-rate buffers.
     public var frameRate: Int
     public var videoBitrate: Int
+    /// H.264 plays everywhere; HEVC writes less for the same look but needs an A9 or newer
+    /// device. `.efficiency` asks for HEVC, and the recorder falls back to H.264 when the
+    /// writer rejects it — so read `RecordingVideoSettings.codecName` off the writer, not this
+    /// property, to know what the file actually is.
+    public var codec: LocalRecordingConfiguration.VideoCodec
     /// Non-nil mixes the microphone and the remote playout from the injected audio device.
     public var audio: AudioRecordingOptions?
+    /// Movie-fragment interval in seconds, `0` disables fragmented writing. See
+    /// `LocalRecordingConfiguration.fragmentInterval`.
+    public var fragmentInterval: TimeInterval
+    /// Free-space policy: when `start()` refuses and when the recorder stops itself. See
+    /// `RecordingStorageLimits`.
+    public var storageLimits: RecordingStorageLimits
 
+    /// `quality` fills in `frameRate`, `videoBitrate` and `codec`; pass any of them to override
+    /// that part of the preset.
     public init(
         outputURL: URL,
-        frameRate: Int = 24,
-        videoBitrate: Int = 6_000_000,
-        audio: AudioRecordingOptions? = nil
+        quality: RecordingQuality = .balanced,
+        frameRate: Int? = nil,
+        videoBitrate: Int? = nil,
+        codec: LocalRecordingConfiguration.VideoCodec? = nil,
+        audio: AudioRecordingOptions? = nil,
+        fragmentInterval: TimeInterval = 2,
+        storageLimits: RecordingStorageLimits = .standard
     ) {
         self.outputURL = outputURL
-        self.frameRate = frameRate
-        self.videoBitrate = videoBitrate
+        self.quality = quality
+        self.frameRate = frameRate ?? quality.frameRate
+        self.videoBitrate = videoBitrate ?? quality.videoBitrate
+        self.codec = codec ?? quality.codec
         self.audio = audio
+        self.fragmentInterval = fragmentInterval
+        self.storageLimits = storageLimits
     }
 }
 
@@ -64,6 +87,26 @@ public final class ScreenRecorder {
     private var captureStarted = false
     private var hasFinishedFile = false
 
+    /// Fires once when the recorder stops itself — free space crossed the low-water mark or
+    /// the writer failed. `url` is non-nil when a playable file was finalized; `error` says
+    /// why it stopped. A host that calls `stop()` receives the same outcome from that call.
+    public var onInterruption: (@MainActor (URL?, LocalRecordingError) -> Void)?
+
+    private var interruptionTask: Task<Void, Never>?
+    private var interruptionOutcome: (URL?, LocalRecordingError)?
+    /// Set on `videoQueue` so a failing append storms into one interruption, not one per frame.
+    private var interruptionRequested = false
+    private var lastStorageCheck = Date.distantPast
+
+    /// The file the recorder writes. The container decides the extension, so an `.mp4` name
+    /// passed in becomes `.mov` while fragmented writing is on; `stop()` returns this URL.
+    private var outputURL: URL {
+        RecordingFileNaming.outputURL(
+            configuration.outputURL,
+            fragmentInterval: configuration.fragmentInterval
+        )
+    }
+
     public init(configuration: ScreenRecordingConfiguration) {
         self.configuration = configuration
     }
@@ -76,6 +119,15 @@ public final class ScreenRecorder {
     public func start() async throws {
         guard !captureStarted else { throw LocalRecordingError.alreadyRecording }
         guard configuration.frameRate > 0 else { throw LocalRecordingError.invalidFrameRate }
+        try prepareOutputDirectory()
+        try RecordingStorage.requireSpaceToStart(
+            videoBitrate: configuration.videoBitrate,
+            at: outputURL,
+            limits: configuration.storageLimits
+        )
+        interruptionOutcome = nil
+        interruptionRequested = false
+        lastStorageCheck = .distantPast
 
         let recorder = RPScreenRecorder.shared()
         guard recorder.isAvailable else {
@@ -115,11 +167,20 @@ public final class ScreenRecorder {
             captureStarted = false
             throw error
         }
-        Self.log.notice("screen recording started")
+        Self.log.notice("screen recording started (\(self.configuration.quality.summary, privacy: .public))")
     }
 
     @MainActor
     public func stop() async throws -> URL {
+        if let interruptionTask {
+            await interruptionTask.value
+            self.interruptionTask = nil
+            if let (url, error) = interruptionOutcome {
+                interruptionOutcome = nil
+                guard let url else { throw error }
+                return url
+            }
+        }
         guard captureStarted else { throw LocalRecordingError.notRecording }
         finishing = true
 
@@ -153,7 +214,10 @@ public final class ScreenRecorder {
             throw LocalRecordingError.writerFailed(
                 appendError ?? "no video frame was written")
         }
-        return configuration.outputURL
+        // The index is on disk only now, so the final name is published at the very end: a
+        // crash leaves a `.part` that `RecordingFileNaming.recoverablePartials` reports.
+        try promotePartialFile()
+        return outputURL
     }
 
     @MainActor
@@ -171,7 +235,116 @@ public final class ScreenRecorder {
         adaptor = nil
         audioWriter = nil
         captureStarted = false
-        try? FileManager.default.removeItem(at: configuration.outputURL)
+        interruptionTask?.cancel()
+        interruptionTask = nil
+        interruptionOutcome = nil
+        Self.removeOutputFiles(for: outputURL)
+    }
+
+    // MARK: - Automatic stop
+
+    /// Stops from inside the recorder: free space crossed the low-water mark or the writer
+    /// failed. Runs the same finalization as `stop()` and reports through `onInterruption`.
+    @MainActor
+    func interrupt(_ reason: LocalRecordingError) {
+        guard captureStarted, !finishing, interruptionTask == nil else { return }
+        finishing = true
+        interruptionTask = Task { @MainActor [weak self] in
+            await self?.finishForInterruption(reason)
+        }
+    }
+
+    /// Called on `videoQueue`; one request per recording, not one per failed frame.
+    private func interruptFromVideoQueue(_ reason: LocalRecordingError) {
+        guard !interruptionRequested else { return }
+        interruptionRequested = true
+        Task { @MainActor [weak self] in self?.interrupt(reason) }
+    }
+
+    /// Space is checked once a second off the frame callback, so a full volume ends in a
+    /// finished file instead of a stream of failed appends.
+    private func checkStorageFromVideoQueue() {
+        guard !interruptionRequested else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastStorageCheck) >= 1 else { return }
+        lastStorageCheck = now
+        let lowWater = configuration.storageLimits.lowWaterMark(videoBitrate: configuration.videoBitrate)
+        guard let available = RecordingStorage.availableBytes(at: outputURL), available < lowWater
+        else { return }
+        interruptFromVideoQueue(.storageLow(available: available))
+    }
+
+    @MainActor
+    private func finishForInterruption(_ reason: LocalRecordingError) async {
+        await stopCapture()
+        var frames = 0
+        videoQueue.sync {
+            detachAudioTap()
+            audioWriter?.finish()
+            videoInput?.markAsFinished()
+            frames = appendedVideoFrames
+        }
+        await finishWritingIfNeeded()
+        // `cancel()` may have run while the writer was closing; then nothing is published.
+        let stillWanted = captureStarted
+        captureStarted = false
+
+        var failure = reason
+        var finalURL: URL?
+        if let writer, writer.status == .failed {
+            failure = .writerFailed(writer.error?.localizedDescription ?? "the screen writer failed")
+        } else if stillWanted, frames > 0 {
+            do {
+                try promotePartialFile()
+                finalURL = outputURL
+            } catch {
+                failure = .writerFailed(error.localizedDescription)
+            }
+        }
+        guard stillWanted else { return }
+        interruptionOutcome = (finalURL, failure)
+        let handler = onInterruption
+        onInterruption = nil
+        handler?(finalURL, failure)
+    }
+
+    // MARK: - Output file
+
+    /// The configured directory may be brand new (per-meeting folder); failing here must be a
+    /// recording error, not an `AVAssetWriter` throw from a background callback.
+    private func prepareOutputDirectory() throws {
+        do {
+            try FileManager.default.createDirectory(
+                at: outputURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            throw LocalRecordingError.outputUnavailable(error.localizedDescription)
+        }
+    }
+
+    private static func removeOutputFiles(for outputURL: URL) {
+        let manager = FileManager.default
+        try? manager.removeItem(at: outputURL)
+        try? manager.removeItem(at: RecordingFileNaming.partialURL(for: outputURL))
+    }
+
+    /// Renames `x.mov.part` / `x.mp4.part` to its final name once the movie is finished. A
+    /// failed `finishWriting` keeps the `.part` on purpose — it is the salvageable artifact of
+    /// a broken recording.
+    private func promotePartialFile() throws {
+        let manager = FileManager.default
+        let partial = RecordingFileNaming.partialURL(for: outputURL)
+        guard manager.fileExists(atPath: partial.path) else {
+            throw LocalRecordingError.writerFailed("no file was written")
+        }
+        try? manager.removeItem(at: outputURL)
+        do {
+            try manager.moveItem(at: partial, to: outputURL)
+        } catch {
+            throw LocalRecordingError.writerFailed(
+                "cannot finalize the recording: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Capture
@@ -229,6 +402,8 @@ public final class ScreenRecorder {
                 try makeWriter(size: sourceSize)
             } catch {
                 Self.log.error("writer setup failed: \(String(describing: error), privacy: .public)")
+                interruptFromVideoQueue(.writerFailed(
+                    "the screen writer could not start: \(error.localizedDescription)"))
                 return
             }
         }
@@ -262,10 +437,12 @@ public final class ScreenRecorder {
             if let retimed = Self.retimed(sampleBuffer, pts: pts, frameRate: configuration.frameRate) {
                 if videoInput.append(retimed) {
                     appendedVideoFrames += 1
+                    checkStorageFromVideoQueue()
                 } else {
                     lastAppendError = writer?.error?.localizedDescription ?? "append returned false"
                     Self.log.error("screen append failed: \(self.lastAppendError ?? "", privacy: .public)")
                     NSLog("[screen] append failed: %@", lastAppendError ?? "")
+                    interruptFromVideoQueue(.writerFailed(lastAppendError!))
                 }
             } else {
                 lastAppendError = "retiming the captured buffer failed"
@@ -274,15 +451,26 @@ public final class ScreenRecorder {
         } else {
             // Rotation changes the buffer size and the writer size is fixed; letterbox instead
             // of dropping the rest of the recording.
-            appendLetterboxed(imageBuffer, sourceSize: sourceSize, pts: pts)
+            if appendLetterboxed(imageBuffer, sourceSize: sourceSize, pts: pts) {
+                appendedVideoFrames += 1
+                checkStorageFromVideoQueue()
+            } else {
+                lastAppendError = writer?.error?.localizedDescription ?? "letterbox append failed"
+                NSLog("[screen] letterbox append failed: %@", lastAppendError ?? "")
+                interruptFromVideoQueue(.writerFailed(lastAppendError!))
+            }
         }
     }
 
-    private func appendLetterboxed(_ imageBuffer: CVPixelBuffer, sourceSize: CGSize, pts: CMTime) {
-        guard let adaptor, let pool = adaptor.pixelBufferPool else { return }
+    private func appendLetterboxed(
+        _ imageBuffer: CVPixelBuffer,
+        sourceSize: CGSize,
+        pts: CMTime
+    ) -> Bool {
+        guard let adaptor, let pool = adaptor.pixelBufferPool else { return false }
         var destination: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destination) == kCVReturnSuccess,
-              let destination else { return }
+              let destination else { return false }
 
         let scale = min(canvasSize.width / sourceSize.width, canvasSize.height / sourceSize.height)
         let image = CIImage(cvPixelBuffer: imageBuffer)
@@ -295,7 +483,7 @@ public final class ScreenRecorder {
             bounds: CGRect(origin: .zero, size: canvasSize),
             colorSpace: CGColorSpaceCreateDeviceRGB()
         )
-        adaptor.append(destination, withPresentationTime: pts)
+        return adaptor.append(destination, withPresentationTime: pts)
     }
 
     private func videoOffset(for sampleBuffer: CMSampleBuffer) -> Double {
@@ -317,19 +505,34 @@ public final class ScreenRecorder {
         let height = min(4096, max(2, Int(size.height.rounded()) & ~1))
         canvasSize = CGSize(width: width, height: height)
 
-        try? FileManager.default.removeItem(at: configuration.outputURL)
-        let writer = try AVAssetWriter(url: configuration.outputURL, fileType: .mp4)
+        Self.removeOutputFiles(for: outputURL)
+        // Fragmented output only works reliably in a QuickTime container; see
+        // `RecordingFileNaming.fileExtension(forFragmentInterval:)`.
+        let writer = try AVAssetWriter(
+            url: RecordingFileNaming.partialURL(for: outputURL),
+            fileType: configuration.fragmentInterval > 0 ? .mov : .mp4
+        )
+        if configuration.fragmentInterval > 0 {
+            // Fragment writing keeps a readable index on disk while recording; see
+            // `LocalRecordingConfiguration.fragmentInterval`.
+            writer.movieFragmentInterval = CMTime(
+                seconds: configuration.fragmentInterval,
+                preferredTimescale: 600
+            )
+        }
 
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: configuration.videoBitrate,
-                AVVideoExpectedSourceFrameRateKey: configuration.frameRate,
-                AVVideoMaxKeyFrameIntervalKey: configuration.frameRate * 2,
-            ],
-        ])
+        var settings = RecordingVideoSettings.make(
+            codec: configuration.codec,
+            width: width,
+            height: height,
+            videoBitrate: configuration.videoBitrate,
+            frameRate: configuration.frameRate
+        )
+        settings = RecordingVideoSettings.applyingFallback(settings, writer: writer) { message in
+            Self.log.notice("\(message, privacy: .public)")
+            NSLog("[screen] %@", message)
+        }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
         guard writer.canAdd(input) else {
             throw LocalRecordingError.writerFailed("cannot add screen video input")
@@ -380,9 +583,11 @@ public final class ScreenRecorder {
             audioWriter = recordingAudio
             audioSource = tapSource
         }
-        NSLog("[screen] writer %dx%d audio=%d status=%ld", width, height,
-              self.audioWriter != nil ? 1 : 0, writer.status.rawValue)
-        Self.log.notice("screen writer \(width)x\(height) audio=\(self.audioWriter != nil, privacy: .public)")
+        let codecName = RecordingVideoSettings.codecName(settings)
+        NSLog("[screen] writer %dx%d codec=%@ audio=%d status=%ld", width, height,
+              codecName, self.audioWriter != nil ? 1 : 0, writer.status.rawValue)
+        Self.log.notice(
+            "screen writer \(width)x\(height) codec=\(codecName, privacy: .public) audio=\(self.audioWriter != nil, privacy: .public)")
     }
 
     private static func retimed(

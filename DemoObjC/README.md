@@ -124,6 +124,9 @@ SwiftPM target。
 | `JITSI_DEMO_CUSTOM_ADM=1` | 连接前打开自建 ADM（`JitsiSDK.useCustomAudioDevice`，对应配置页同名开关）；改变后需重启 app |
 | `JITSI_DEMO_RECORD_SECONDS=10` | 入会后 2 秒开始本地录制，录满 N 秒自动停止，日志里打出 `recording file: <path>` |
 | `JITSI_DEMO_SCREEN_SECONDS=10` | 入会后 4 秒开始屏幕录制（ReplayKit，真机专用），**从真正开始录的那刻**计时 N 秒后停止；日志里打出 `screen recording saved: <path>` |
+| `JITSI_DEMO_RECORD_DIR=/path/to/dir` | 录制产物改写到指定目录（默认 `Library/Caches`）；文件名固定为 `<会议ID>-<recording\|screen>-<yyyyMMdd-HHmmss>.mov`（关闭分片时为 `.mp4`）。启动时会打印上次崩溃残留的 `.part` |
+| `JITSI_DEMO_MIN_FREE_MB=500` / `JITSI_DEMO_LOW_WATER_MB=400` | 覆盖磁盘阈值（`JitsiSDK.recordingStorageLimits`），并关掉按码率缩放：可用空间低于 `MIN_FREE_MB` 时拒绝开始，低于 `LOW_WATER_MB` 时录制自停。用来在没写满的手机上验证“空间不足自动停止并回调” |
+| `JITSI_DEMO_RECORD_QUALITY=balanced` | 录制画质预设（`JitsiSDK.recordingQuality`）：`fidelity` = H.264 6 Mbps @24 fps（老默认），`balanced` = H.264 High 3.5 Mbps @15 fps（默认），`efficiency` = HEVC 3.5 Mbps @15 fps（设备编不了 HEVC 时自动回退 H.264，日志里有一行 `falling back to H.264`）。启动日志会打印最终取值 |
 | `JITSI_DEMO_SCREEN_SHARE=1` | 入会后 4 秒调用 `startScreenShare` 并弹出广播面板；模拟器只能验证调用/状态，画面要真机跑广播 |
 | `JITSI_DEMO_MERGE_SCREEN=1` | 远端屏幕共享改成"顶掉摄像头、每人一个画面"；默认是分开两个画面（`<名字>` + `<名字> 的屏幕`） |
 | `JITSI_DEMO_BACKGROUND=blur` | 入会 3 秒后打开默认模糊虚拟背景，日志打印 `virtual background → blur`；验证原生帧处理链路不需要点按钮 |

@@ -1636,9 +1636,61 @@ shim 后先跑它，再跑 `./Scripts/build-xcframework.sh`。
 
 ObjC 门面另有 `startScreenRecording` / `stopScreenRecording` / `isScreenRecording`：ReplayKit
 录“用户看到的画面”（`Sources/JitsiMedia/ScreenRecorder.swift`），音频仍取注入设备的
-麦克风 + 远端混音，一次写成一个 MP4（H.264 24 fps / 6 Mbps + 48 kHz mono AAC），
-文件在 `Library/Caches/jitsi-screen-<时间戳>.mp4`。停止后 URL 同时经
+麦克风 + 远端混音，一次写成一个 `.mov`（默认 H.264 High 3.5 Mbps @15 fps + 48 kHz mono AAC），
+文件名为 `<会议ID>-screen-<yyyyMMdd-HHmmss>.mov`，默认放在 `Library/Caches`。停止后 URL 同时经
 `jitsiDidFinishLocalRecording:error:` 和 stop 的 completion 回传。
+
+* **画质预设**：`JitsiSDK.recordingQuality`（`JitsiRecordingQuality`，默认 `.balanced`）一次
+  决定编码器、帧率上限和平均码率：
+  `.fidelity` = H.264 6 Mbps @24 fps（历史默认，文件最大、到哪都能播）；
+  `.balanced` = H.264 High + B 帧 3.5 Mbps @15 fps；`.efficiency` = HEVC 3.5 Mbps @15 fps。
+  帧率只是上限、码率是平均值，静止画面实际写入远低于标称（实测 1080p 屏幕约 2.1 Mbps），
+  所以 3.5 Mbps 的观感与 6 Mbps 接近而体积约一半。`recordingVideoBitrate` /
+  `recordingFrameRate` 单独覆盖某一项（0 = 用预设值）。Swift 侧对应 `RecordingQuality` 加
+  `LocalRecordingConfiguration(quality:frameRate:videoBitrate:codec:)` /
+  `ScreenRecordingConfiguration`（后者第一次暴露 `codec`）。High profile + B 帧在同等观感下
+  省 10–20%，这是 3.5 Mbps 能替代 6 Mbps 的前提；编码设置集中在
+  `Sources/JitsiMedia/RecordingVideoSettings.swift`。
+* **HEVC 回退**：`.efficiency` 只是“请求” HEVC。写入器不接受该尺寸的 HEVC（设备没有硬件
+  编码器、模拟器、系统版本过旧）时自动降成 H.264 High，仍按 3.5 Mbps 写，日志里有一行
+  `HEVC is not available for this video size; falling back to H.264`。文件真实编码以写入器
+  为准，不要假设等于请求值；`ScreenRecorder` 的 `configuration.codec` 只表示意图。
+
+* **路径可配置**：`JitsiSDK.recordingDirectory`（nil = `Library/Caches`），每次
+  `start…Recording` 重新读取；目录不存在按需创建，失败报
+  `LocalRecordingError.outputUnavailable`。要长期保留就指到 `Documents/` 下。
+* **文件名以会议 ID 为前缀**：本地录制是 `<会议ID>-recording-<yyyyMMdd-HHmmss>.mov`，
+  屏幕录制是 `-screen-`（关闭分片时扩展名是 `.mp4`）。会议 ID 取
+  `conference.options.name`（切分组房间后跟着变），保留字母数字与 `-_`，其余字符折叠成
+  `-`，超长截到 48 字符；同一秒内的第二次录制追加 `-2`、`-3`，不会覆盖。规则集中在
+  `Sources/JitsiCore/RecordingFileNaming.swift`。
+* **分片写入 + `.part` 收尾**：`recordingFragmentInterval` 默认 2 s；2 s 正好等于写入器
+  已有的 `frameRate * 2` 关键帧间隔，所以不额外插同步帧。录制期间索引就落盘，进程被杀时
+  文件仍能播到最后一片。录制先写 `xxx.mov.part`，`finishWriting` 成功后才 rename 成
+  `xxx.mov`——目录里出现的成品文件一定是完整的。
+* **为什么分片用 `.mov` 而不是 `.mp4`**：`AVAssetWriter` 的分片 MP4 在实时压力下会随机
+  失败（`AVFoundationErrorDomain -11800` / `OSStatus -16341`，Apple 论坛有同样报告），
+  一旦失败整段录制作废；分片 MOV 实测稳定（同一压测 7/7 成功，分片 MP4 0/6）。
+  `recordingFragmentInterval = 0` 回到单 `moov` 的 `.mp4`，代价是崩溃后文件不可播。
+* **崩溃残留**：`JitsiSDK.recoverableRecordingFiles` 返回残留的 `.part`（新→旧），不自动删除；
+  需要内容时用同参数的正常文件做模板跑 `untrunc` 一类工具。
+* **回调时机**：`jitsiDidFinishLocalRecording:error:` 只在 `stop…Recording` 里、`finishWriting`
+  完成且 rename 之后触发一次。`start` 不回调；退会 / `leave()` / `shutdown()` 会取消录制并
+  删除文件，也不回调（残留的 `.part` 走上面的恢复 API）。
+* **磁盘不足**：`start…Recording` 先用 `volumeAvailableCapacityForImportantUsage` 预检，不足
+  `max(200 MB, 码率 × 4 分钟)` 直接拒绝（`LocalRecordingError.insufficientStorage`，ObjC
+  error code 2），不会留下空文件。录制中每秒巡检：低于 `max(100 MB, 码率 × 30 秒)`
+  就**主动优雅收尾**（停采集 → `markAsFinished` → `finishWriting` → rename）并回调
+  （`storageLow`，code 3；此时 `fileURL` 与 `error` 同时非空，文件完整可播）。帧 `append`
+  失败或 writer 进入 failed 走同一条路径（code 1）。阈值集中在
+  `Sources/JitsiCore/RecordingStorage.swift`；Swift 侧直接调录制器时通过
+  `onInterruption: (URL?, LocalRecordingError) -> Void` 拿到同一结果，`stop()` 在自停后再调
+  会返回同一个 URL 而不是二次收尾。
+* **阈值可配**：两个数都是 `max(下限, 码率 × 时长)`。ObjC 用
+  `JitsiSDK.recordingStorageLimits`（`JitsiRecordingStorageLimits` 的四个字段），Swift 用
+  `RecordingStorageLimits` 塞进 `LocalRecordingConfiguration.storageLimits` /
+  `ScreenRecordingConfiguration.storageLimits`，每次 `start…Recording` 重新读取。把两个
+  headroom 秒数设成 0 就是“只看剩余字节”的平铺阈值；把下限设成 0 等于关掉该项检查。
 
 * 只在真机 + 前台有效；模拟器或被 MDM 禁用时 `start` 返回
   `"Screen recording is not available on this device."`（`LocalRecordingError.screenCaptureUnavailable`）。
@@ -1652,7 +1704,7 @@ ObjC 门面另有 `startScreenRecording` / `stopScreenRecording` / `isScreenReco
 
 **真机验收（iPhone 15，iOS 27.2.1，2026-11-24）**：DemoObjC 控制栏的 **Screen** 按钮（env
 `JITSI_DEMO_SCREEN_SECONDS=N`，配合 `JITSI_DEMO_CUSTOM_ADM=1`）走完整条链路。产物
-886×1920、H.264（实践 ~15 fps / ~2.1 Mbps，24 fps 只是上限）+ 48 kHz mono AAC（~60 kbps），
+886×1920、H.264（当时的默认 `.fidelity`：24 fps 上限，实践 ~15 fps / ~2.1 Mbps）+ 48 kHz mono AAC（~60 kbps），
 时长与视频一致（9.24 s 视频 / 443,719 个音频样本 = 9.24 s @48 kHz），说明 ADM 的 host 时钟与
 屏幕帧共用一条时间轴。两个坑已修：`CMTimeCompare(pts, .invalid)` 恒为 0（NaN），曾让首帧永远
 被丢、文件停在 0 字节；音频 input 若在 `startWriting()` 之后才 add 会被拒，音轨静默消失。

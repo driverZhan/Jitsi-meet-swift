@@ -1097,7 +1097,6 @@ static UIImage *SymbolImage(NSString *name) {
     JitsiSDK *sdk = [JitsiSDK shared];
     
     
-    
     sdk.videoFollowsDeviceRotation = NO;
     sdk.defaultCanvasStyle.showsAudioLevel = NO;
     sdk.useCustomAudioDevice = YES;
@@ -1105,6 +1104,55 @@ static UIImage *SymbolImage(NSString *name) {
     // Also read at bootstrap: a change needs a relaunch.
     sdk.mergesRemoteScreenShareWithCamera = YES;
     sdk.preferredAudioOutput = JitsiAudioOutputRouteReceiver;
+    // `JITSI_DEMO_RECORD_DIR` points recordings at a custom folder (Documents keeps them out
+    // of Caches, which iOS may purge). Names are `<meetingID>-<kind>-<timestamp>.mov`
+    // (`.mp4` when `recordingFragmentInterval` is 0).
+//    NSString *recordDir = NSProcessInfo.processInfo.environment[@"JITSI_DEMO_RECORD_DIR"];
+    NSString *recordDir = [self fileDirectory];
+    NSLog(@"[recordDir] %@",recordDir);
+    if (recordDir.length > 0) {
+        sdk.recordingDirectory = [NSURL fileURLWithPath:recordDir isDirectory:YES];
+    }
+    // `.part` files a crashed recording left behind: the recovery path after a force-quit.
+    for (NSURL *url in sdk.recoverableRecordingFiles) {
+        [self appendLog:[NSString stringWithFormat:@"recoverable recording: %@", url.path]];
+    }
+    // Free-space policy override, so the automatic stop can be driven on a device whose disk is
+    // nowhere near full: set the low-water mark above the free space and recording stops itself.
+    NSString *minFreeMB = NSProcessInfo.processInfo.environment[@"JITSI_DEMO_MIN_FREE_MB"];
+    NSString *lowWaterMB = NSProcessInfo.processInfo.environment[@"JITSI_DEMO_LOW_WATER_MB"];
+    if (minFreeMB.length > 0 || lowWaterMB.length > 0) {
+        JitsiRecordingStorageLimits *limits = [JitsiRecordingStorageLimits standard];
+        limits.startHeadroomSeconds = 0;
+        limits.lowWaterHeadroomSeconds = 0;
+        if (minFreeMB.length > 0) {
+            limits.minimumStartBytes = 100 * 1024 * 1024 * 1024;
+        }
+        if (lowWaterMB.length > 0) {
+            limits.minimumLowWaterBytes = lowWaterMB.longLongValue * 1024 * 1024;
+        }
+        sdk.recordingStorageLimits = limits;
+        [self appendLog:[NSString stringWithFormat:@"recording limits: start>=%lldMB low<%lldMB",
+                         limits.minimumStartBytes / (1024 * 1024),
+                         limits.minimumLowWaterBytes / (1024 * 1024)]];
+    }
+    // Video preset: `JITSI_DEMO_RECORD_QUALITY=fidelity|balanced|efficiency` (default
+    // balanced = H.264 High 3.5 Mbps @15 fps). `efficiency` asks for HEVC; on a device without
+    // it the recorder logs a fallback and writes H.264 instead.
+    NSString *quality = [NSProcessInfo.processInfo.environment[@"JITSI_DEMO_RECORD_QUALITY"]
+                         lowercaseString];
+    quality = @"fidelity";
+    if (quality.length > 0) {
+        if ([quality isEqualToString:@"fidelity"]) {
+            sdk.recordingQuality = JitsiRecordingQualityFidelity;
+        } else if ([quality isEqualToString:@"efficiency"]) {
+            sdk.recordingQuality = JitsiRecordingQualityEfficiency;
+        } else if (![quality isEqualToString:@"balanced"]) {
+            [self appendLog:[NSString stringWithFormat:@"ignoring unknown recording quality: %@", quality]];
+        }
+    }
+    [self appendLog:[NSString stringWithFormat:@"recording quality=%d (0 fidelity, 1 balanced, 2 efficiency)",
+                     (int)sdk.recordingQuality]];
     [self appendLog:[NSString stringWithFormat:@"bootstrap conferenceHost=%@ customADM=%d",
                      [self hostFromServiceURL:serviceURL], sdk.useCustomAudioDevice]];
 
@@ -1150,6 +1198,11 @@ static UIImage *SymbolImage(NSString *name) {
             [innerSelf beginPreview];
         }];
     }];
+}
+
+- (NSString *)fileDirectory {
+    NSString *documentPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];;
+    return [documentPath stringByAppendingPathComponent:@"record"];
 }
 
 - (void)joinTapped:(id)sender {
@@ -1845,13 +1898,16 @@ static UIImage *SymbolImage(NSString *name) {
     [self refreshUI];
 }
 
-/// The finished file lives in the app container's caches directory; the path is logged so it
-/// can be pulled with Xcode (Devices → Download Container) or `devicectl device copy from`.
+/// The finished file lives in `recordingDirectory` (caches by default) and is named
+/// `<meetingID>-<recording|screen>-<yyyyMMdd-HHmmss>.mov`; the path is logged so it can be
+/// pulled with Xcode (Devices → Download Container) or `devicectl device copy from`.
 - (void)jitsiDidFinishLocalRecording:(NSURL *)fileURL error:(NSError *)error {
+    // Both can be set: a disk-full stop closes the movie (file kept) and reports why.
+    if (fileURL) {
+        [self appendLog:[NSString stringWithFormat:@"recording file: %@", fileURL.path]];
+    }
     if (error) {
         [self reportFailure:@"localRecording" error:error];
-    } else {
-        [self appendLog:[NSString stringWithFormat:@"recording file: %@", fileURL.path]];
     }
     [self refreshUI];
 }

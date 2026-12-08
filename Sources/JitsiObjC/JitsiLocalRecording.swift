@@ -13,16 +13,37 @@ import JitsiMedia
 final class JitsiLocalRecording {
     private let outputURL: URL
     private let canvas: CGSize
+    private let quality: RecordingQuality
+    /// Nil keeps the preset's value.
+    private let videoBitrate: Int?
+    private let frameRate: Int?
+    private let fragmentInterval: TimeInterval
+    private let storageLimits: RecordingStorageLimits
     private let tiles: @MainActor () -> [RecordingTile]
     private var recorder: LocalVideoRecorder?
+
+    /// Forwarded to the recorder so the façade hears about a disk-full stop.
+    var onInterruption: (@MainActor (URL?, LocalRecordingError) -> Void)? {
+        didSet { recorder?.onInterruption = onInterruption }
+    }
 
     init(
         outputURL: URL,
         canvas: CGSize = CGSize(width: 1280, height: 720),
+        quality: RecordingQuality = .balanced,
+        videoBitrate: Int? = nil,
+        frameRate: Int? = nil,
+        fragmentInterval: TimeInterval = 2,
+        storageLimits: RecordingStorageLimits = .standard,
         tiles: @escaping @MainActor () -> [RecordingTile]
     ) {
         self.outputURL = outputURL
         self.canvas = canvas
+        self.quality = quality
+        self.videoBitrate = videoBitrate
+        self.frameRate = frameRate
+        self.fragmentInterval = fragmentInterval
+        self.storageLimits = storageLimits
         self.tiles = tiles
     }
 
@@ -33,10 +54,12 @@ final class JitsiLocalRecording {
         let configuration = LocalRecordingConfiguration(
             outputURL: outputURL,
             canvasSize: canvas,
-            frameRate: 24,
-            videoBitrate: 2_000_000,
-            codec: .h264,
-            audio: audio ? AudioRecordingOptions() : nil
+            quality: quality,
+            frameRate: frameRate,
+            videoBitrate: videoBitrate,
+            audio: audio ? AudioRecordingOptions() : nil,
+            fragmentInterval: fragmentInterval,
+            storageLimits: storageLimits
         )
         // `LocalVideoRecorder` calls the provider on the main actor; bridging the isolation
         // here keeps `tiles` simple and lets it read live conference state.
@@ -44,6 +67,7 @@ final class JitsiLocalRecording {
             MainActor.assumeIsolated { tiles() }
         }
         let recorder = LocalVideoRecorder(configuration: configuration, layoutProvider: provider)
+        recorder.onInterruption = onInterruption
         try await recorder.start()
         self.recorder = recorder
     }

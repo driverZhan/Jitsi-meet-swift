@@ -128,12 +128,12 @@ public final class LocalRecordingController: ObservableObject {
         let canvas = CGSize(width: 1280, height: 720)
         // Audio needs the injected audio device; without it the recorder throws instead of
         // producing a silent track, so only ask for audio when the SDK is configured for it.
+        // The quality preset matches the ObjC façade's default; `.fidelity` is the old
+        // 6 Mbps @24 fps setting when the example needs smoother motion.
         let config = LocalRecordingConfiguration(
             outputURL: outputURL,
             canvasSize: canvas,
-            frameRate: 24,
-            videoBitrate: 2_000_000,
-            codec: .h264,
+            quality: .balanced,
             audio: JitsiMeet.shared.config.useCustomAudioDevice ? AudioRecordingOptions() : nil
         )
         let box = layoutBox
@@ -144,6 +144,15 @@ public final class LocalRecordingController: ObservableObject {
                 remoteTrackIDs: state.remoteTrackIDs,
                 canvasSize: canvas
             )
+        }
+        // Disk-full / writer failure: the recorder finalizes the movie it has and says why.
+        newRecorder.onInterruption = { [weak self] url, error in
+            guard let self else { return }
+            self.recorder = nil
+            self.isRecording = false
+            self.status = url == nil
+                ? "Recording stopped: \(error.localizedDescription)"
+                : "Stopped early, file kept: \(error.localizedDescription)"
         }
         do {
             try await newRecorder.start()
@@ -158,11 +167,13 @@ public final class LocalRecordingController: ObservableObject {
     private func stopAndSave() async {
         guard let active = recorder else { return }
         do {
-            _ = try await active.stop()
+            // The container follows the fragment setting, so the finished file may not be the
+            // `.mp4` name passed in: always save what `stop()` returns.
+            let savedURL = try await active.stop()
             recorder = nil
             isRecording = false
             status = "Saving to Photos…"
-            try await saveToPhotoLibrary()
+            try await saveToPhotoLibrary(at: savedURL)
             status = "Saved to Photos"
         } catch {
             recorder = nil
@@ -171,7 +182,7 @@ public final class LocalRecordingController: ObservableObject {
         }
     }
 
-    private func saveToPhotoLibrary() async throws {
+    private func saveToPhotoLibrary(at url: URL) async throws {
         let current = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         if current == .notDetermined {
             let granted = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -183,7 +194,7 @@ public final class LocalRecordingController: ObservableObject {
         }
 
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: self.outputURL)
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
         }
     }
 }

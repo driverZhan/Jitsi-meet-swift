@@ -253,6 +253,74 @@ public final class JitsiCanvasStyle: NSObject {
     }
 }
 
+/// Quality preset for `start…Recording`'s video track, mirroring `RecordingQuality`.
+///
+/// The frame rate is a cap and the bitrate is an average, so a still screen writes far less
+/// than the nominal figure. `.efficiency` needs HEVC: on a device without it the recorder logs
+/// and falls back to H.264 with `.balanced`'s bitrate, so the file is still valid. Change the
+/// preset before `start…Recording`; an in-flight recording keeps what it started with.
+@objc public enum JitsiRecordingQuality: Int {
+    /// H.264, 6 Mbps, 24 fps: the historical setting, largest files, plays everywhere.
+    case fidelity
+    /// H.264 High with B frames, 3.5 Mbps, 15 fps: the default.
+    case balanced
+    /// HEVC, 3.5 Mbps, 15 fps; falls back to H.264 where HEVC is unavailable.
+    case efficiency
+
+    /// The Swift counterpart.
+    var value: RecordingQuality {
+        switch self {
+        case .fidelity: return .fidelity
+        case .balanced: return .balanced
+        case .efficiency: return .efficiency
+        }
+    }
+}
+
+/// Free-space policy for `start…Recording`, in the units a host can reason about: bytes.
+///
+/// `JitsiSDK.recordingStorageLimits` starts from `standard` and is read again for every
+/// recording. Both thresholds are `max(floor, bitrate × headroom)`, so `.fidelity`'s 6 Mbps
+/// asks for more room than the 3.5 Mbps default. Set the headroom seconds to 0 for flat byte
+/// thresholds that ignore the bitrate; set a floor to 0 to disable that check entirely.
+@objcMembers
+public final class JitsiRecordingStorageLimits: NSObject {
+    /// Refuse to start below this many bytes (with the bitrate headroom applied).
+    public var minimumStartBytes: Int64
+    /// Stop the recording — keeping the file — below this many bytes.
+    public var minimumLowWaterBytes: Int64
+    /// Footage in seconds the start check insists on.
+    public var startHeadroomSeconds: Int64
+    /// Footage in seconds the low-water mark leaves room for.
+    public var lowWaterHeadroomSeconds: Int64
+
+    public init(
+        minimumStartBytes: Int64 = 200 * 1024 * 1024,
+        minimumLowWaterBytes: Int64 = 100 * 1024 * 1024,
+        startHeadroomSeconds: Int64 = 240,
+        lowWaterHeadroomSeconds: Int64 = 30
+    ) {
+        self.minimumStartBytes = minimumStartBytes
+        self.minimumLowWaterBytes = minimumLowWaterBytes
+        self.startHeadroomSeconds = startHeadroomSeconds
+        self.lowWaterHeadroomSeconds = lowWaterHeadroomSeconds
+    }
+
+    /// 200 MB / four minutes to start, 100 MB / 30 seconds to keep running.
+    @objc(standard) public static func standard() -> JitsiRecordingStorageLimits {
+        JitsiRecordingStorageLimits()
+    }
+
+    var value: RecordingStorageLimits {
+        RecordingStorageLimits(
+            minimumStartBytes: minimumStartBytes,
+            minimumLowWaterBytes: minimumLowWaterBytes,
+            startHeadroomSeconds: startHeadroomSeconds,
+            lowWaterHeadroomSeconds: lowWaterHeadroomSeconds
+        )
+    }
+}
+
 /// Objective-C entry point.
 ///
 /// This type is `@objc`, so the packaged framework ships a generated
@@ -289,6 +357,37 @@ public final class JitsiSDK: NSObject {
     /// While in a call, switch with `setAudioOutputRoute:completion:`; anything other than
     /// `.receiver` falls back to `.speaker`.
     public var preferredAudioOutput: JitsiAudioOutputRoute = .speaker
+
+    /// Directory local and screen recordings are written to. Nil (default) keeps the
+    /// historical `Library/Caches` location; a per-meeting folder such as
+    /// `Documents/Recordings/<meetingID>` is the usual choice. Created on demand and read
+    /// again for every `start…Recording`, so it can change between recordings. Kept outside
+    /// Caches when the files must survive the system's cache eviction.
+    public var recordingDirectory: URL?
+    /// Movie-fragment interval in seconds used by both recorders. Default 2 keeps a crashed
+    /// recording playable up to its last fragment (the index is on disk while recording, not
+    /// only at `finishWriting`); `0` restores the old single-`moov` behaviour, whose crashed
+    /// files are unplayable. Keep it at or above the keyframe interval (2 s at 24 fps) so no
+    /// extra sync samples are forced.
+    ///
+    /// Fragmented files are written as `.mov`: `AVAssetWriter`'s fragmented MP4 fails at random
+    /// under realtime load. `0` writes the legacy `.mp4`. Change it before `start…Recording`;
+    /// an in-flight recording keeps the container it started with.
+    public var recordingFragmentInterval: TimeInterval = 2
+    /// Free-space policy used by `start…Recording`; see `JitsiRecordingStorageLimits`. Defaults
+    /// to 200 MB / four minutes to start and 100 MB / 30 seconds to keep running, and is read
+    /// again for every recording, so it can change between them.
+    public var recordingStorageLimits: JitsiRecordingStorageLimits = .standard()
+    /// Quality preset for both recorders' video track; see `JitsiRecordingQuality`. Defaults to
+    /// `.balanced` (H.264 High 3.5 Mbps @15 fps); `.fidelity` restores the old 6 Mbps @24 fps
+    /// and `.efficiency` switches to HEVC. Read again for every `start…Recording`.
+    public var recordingQuality: JitsiRecordingQuality = .balanced
+    /// Overrides `recordingQuality`'s bitrate, in bits per second. `0` (default) uses the
+    /// preset's value. Read again for every `start…Recording`.
+    public var recordingVideoBitrate: Int = 0
+    /// Overrides `recordingQuality`'s frame-rate cap. `0` (default) uses the preset's value.
+    /// Read again for every `start…Recording`.
+    public var recordingFrameRate: Int = 0
 
     public private(set) var isConnected = false
     public private(set) var isJoined = false
@@ -1740,13 +1839,20 @@ public final class JitsiSDK: NSObject {
     /// Whether a local recording is running.
     public var isLocalRecording: Bool { localRecording != nil }
 
-    /// Records the conference board to an MP4 in the app's caches directory: the local
-    /// self-view as the stage, remote videos in a grid. When the engine was bootstrapped with
+    /// Records the conference board to a movie in `recordingDirectory` (default:
+    /// `Library/Caches`): the local self-view as the stage, remote videos in a grid. Files are
+    /// named `<meetingID>-recording-<yyyyMMdd-HHmmss>.mov` (`.mp4` when
+    /// `recordingFragmentInterval` is 0), so several recordings of the same meeting stay
+    /// grouped and never overwrite each other. When the engine was bootstrapped with
     /// `useCustomAudioDevice`, the mixed microphone + remote audio is written as an AAC track;
-    /// otherwise the file is video-only.
+    /// otherwise the file is video-only. Video settings come from `recordingQuality` (default
+    /// `.balanced`: H.264 High 3.5 Mbps @15 fps), with `recordingVideoBitrate` /
+    /// `recordingFrameRate` as per-field overrides.
     ///
     /// The finished URL arrives at `JitsiSDKDelegate.jitsiDidFinishLocalRecording:error:` and
-    /// at the stop completion. Leaving the call cancels the recording and deletes the file.
+    /// at the stop completion. Both fire only after `finishWriting` completed and the file was
+    /// renamed from `.part` to its final name; starting a recording never calls back. Leaving the
+    /// call cancels the recording and deletes the file.
     public func startLocalRecording(completion: @escaping (NSError?) -> Void) {
         guard conference != nil else {
             completion(Self.recordingError("Join a conference before recording."))
@@ -1758,10 +1864,22 @@ public final class JitsiSDK: NSObject {
         }
         let canvas = CGSize(width: 1280, height: 720)
         let recording = JitsiLocalRecording(
-            outputURL: Self.localRecordingURL(),
-            canvas: canvas
+            outputURL: recordingOutputURL(kind: .local),
+            canvas: canvas,
+            quality: recordingQuality.value,
+            videoBitrate: recordingVideoBitrate > 0 ? recordingVideoBitrate : nil,
+            frameRate: recordingFrameRate > 0 ? recordingFrameRate : nil,
+            fragmentInterval: recordingFragmentInterval,
+            storageLimits: recordingStorageLimits.value
         ) { [weak self] in
             self?.recordingTiles(canvas: canvas) ?? []
+        }
+        // Disk-full / writer failure: the recorder finalizes what it has and reports once,
+        // through the same delegate as a normal stop so the host has one place to handle it.
+        recording.onInterruption = { [weak self, weak recording] url, error in
+            guard let self, let recording, self.localRecording === recording else { return }
+            self.localRecording = nil
+            self.delegate?.jitsiDidFinishLocalRecording?(url as NSURL?, error: Self.recordingNSError(error))
         }
         Task { @MainActor in
             do {
@@ -1787,7 +1905,7 @@ public final class JitsiSDK: NSObject {
                 self.delegate?.jitsiDidFinishLocalRecording?(url as NSURL, error: nil)
                 completion(url as NSURL, nil)
             } catch {
-                let nsError = Self.nsError(error)
+                let nsError = Self.recordingNSError(error)
                 self.delegate?.jitsiDidFinishLocalRecording?(nil, error: nsError)
                 completion(nil, nsError)
             }
@@ -1820,10 +1938,20 @@ public final class JitsiSDK: NSObject {
     public var isScreenRecording: Bool { screenRecorder?.isRecording ?? false }
 
     /// Records what the app shows, exactly as the user sees it. Audio still comes from the
-    /// injected audio device (mixed microphone + remote), so the file is one MP4 with screen
+    /// injected audio device (mixed microphone + remote), so the file is one movie with screen
     /// video and a 48 kHz AAC track. Needs a foreground app and a real device.
     ///
-    /// `jitsiDidFinishLocalRecording:error:` and the stop completion both receive the URL.
+    /// Video settings come from `recordingQuality` (default `.balanced`: H.264 High 3.5 Mbps
+    /// @15 fps); `.fidelity` restores the old 6 Mbps @24 fps, and `.efficiency` asks for HEVC,
+    /// falling back to H.264 with a log line when the device cannot encode it.
+    /// `recordingVideoBitrate` / `recordingFrameRate` override single fields of the preset.
+    ///
+    /// The file is named `<meetingID>-screen-<yyyyMMdd-HHmmss>.mov` (`.mp4` when
+    /// `recordingFragmentInterval` is 0) and lands in `recordingDirectory` (default
+    /// `Library/Caches`). Only `stopScreenRecording` finishes the file and reports it: `start`
+    /// never calls `jitsiDidFinishLocalRecording:error:`, and leaving the call cancels the
+    /// recording without a callback. The stop completion and the delegate both fire after the
+    /// movie is finished and renamed from `.part` to its final name.
     public func startScreenRecording(completion: @escaping (NSError?) -> Void) {
         guard conference != nil else {
             completion(Self.recordingError("Join a conference before recording."))
@@ -1834,12 +1962,21 @@ public final class JitsiSDK: NSObject {
             return
         }
         let configuration = ScreenRecordingConfiguration(
-            outputURL: Self.screenRecordingURL(),
-            frameRate: 24,
-            videoBitrate: 6_000_000,
-            audio: JitsiMeet.shared.config.useCustomAudioDevice ? AudioRecordingOptions() : nil
+            outputURL: recordingOutputURL(kind: .screen),
+            quality: recordingQuality.value,
+            frameRate: recordingFrameRate > 0 ? recordingFrameRate : nil,
+            videoBitrate: recordingVideoBitrate > 0 ? recordingVideoBitrate : nil,
+            audio: JitsiMeet.shared.config.useCustomAudioDevice ? AudioRecordingOptions() : nil,
+            fragmentInterval: recordingFragmentInterval,
+            storageLimits: recordingStorageLimits.value
         )
         let recorder = ScreenRecorder(configuration: configuration)
+        // Disk-full / writer failure: finalize what ReplayKit already captured and report once.
+        recorder.onInterruption = { [weak self, weak recorder] url, error in
+            guard let self, let recorder, self.screenRecorder === recorder else { return }
+            self.screenRecorder = nil
+            self.delegate?.jitsiDidFinishLocalRecording?(url as NSURL?, error: Self.recordingNSError(error))
+        }
         screenRecorder = recorder
         Task { @MainActor in
             do {
@@ -1865,7 +2002,7 @@ public final class JitsiSDK: NSObject {
                 self.delegate?.jitsiDidFinishLocalRecording?(url as NSURL, error: nil)
                 completion(url as NSURL, nil)
             } catch {
-                let nsError = Self.nsError(error)
+                let nsError = Self.recordingNSError(error)
                 self.delegate?.jitsiDidFinishLocalRecording?(nil, error: nsError)
                 completion(nil, nsError)
             }
@@ -1883,21 +2020,36 @@ public final class JitsiSDK: NSObject {
         }
     }
 
-    private static func localRecordingURL() -> URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("jitsi-recording-\(timestamp()).mp4")
+    /// `.part` files an interrupted recording left behind (crash, force-quit, OOM kill), in
+    /// `recordingDirectory`, newest first. They are never produced by a normal stop: a
+    /// finished file is renamed away from `.part`, so anything still `.part` did not complete and is a
+    /// recovery candidate. Nothing is deleted automatically — hand them to the user or a
+    /// recovery tool.
+    public var recoverableRecordingFiles: [NSURL] {
+        RecordingFileNaming
+            .recoverablePartials(in: recordingOutputDirectory)
+            .map { $0 as NSURL }
     }
 
-    private static func screenRecordingURL() -> URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("jitsi-screen-\(timestamp()).mp4")
+    /// Directory recorded files go to, honouring `recordingDirectory`.
+    private var recordingOutputDirectory: URL {
+        recordingDirectory ?? RecordingFileNaming.defaultDirectory
     }
 
-    private static func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
+    /// `<meetingID>-<kind>-<timestamp>.<mp4|mov>`, resolved against the directory and the
+    /// files already there (a same-second second recording gets `-2`).
+    private func recordingOutputURL(kind: RecordingKind) -> URL {
+        // The room name is the meeting id. A breakout switch updates `options.name`, so the
+        // prefix always names the room the recording belongs to.
+        let meetingID = conference?.options.name ?? mainJoin?.name
+        return RecordingFileNaming(
+            directory: recordingOutputDirectory,
+            meetingID: meetingID,
+            kind: kind,
+            fileExtension: RecordingFileNaming.fileExtension(
+                forFragmentInterval: recordingFragmentInterval
+            )
+        ).resolved().final
     }
 
     private static func recordingError(_ message: String) -> NSError {
@@ -1905,6 +2057,24 @@ public final class JitsiSDK: NSObject {
             domain: "org.jitsi.sdk.recording",
             code: 1,
             userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+
+    /// Recording failures in one stable domain, so hosts can branch on `code` instead of
+    /// matching localized text: 1 = failed (writer/output), 2 = not enough space to start,
+    /// 3 = stopped itself because free space ran low (the file is still usable).
+    private static func recordingNSError(_ error: Error) -> NSError {
+        guard let error = error as? LocalRecordingError else { return error as NSError }
+        let code: Int
+        switch error {
+        case .insufficientStorage: code = 2
+        case .storageLow: code = 3
+        default: code = 1
+        }
+        return NSError(
+            domain: "org.jitsi.sdk.recording",
+            code: code,
+            userInfo: [NSLocalizedDescriptionKey: error.localizedDescription]
         )
     }
 
@@ -3934,6 +4104,18 @@ public protocol JitsiSDKDelegate: AnyObject {
 
     /// A local recording finished. `fileURL` is nil when it failed; the stop completion
     /// receives the same result.
+    ///
+    /// Fires once, from `stopLocalRecording` / `stopScreenRecording`, after `finishWriting`
+    /// returned and the file was renamed from `.part` to its final name — never on start, and
+    /// not when leaving the call cancels the recording (that path deletes the file, and any
+    /// `.part` left by a crash shows up in `JitsiSDK.recoverableRecordingFiles` instead).
+    ///
+    /// Also fires when the recorder stops itself because free space ran out or the writer
+    /// failed. In that case `fileURL` and `error` may both be non-nil: the recorder closes the
+    /// movie it has (so the file is playable) and reports why it stopped early. Treat the pair
+    /// as "saved, but stopped for this reason". `error.domain` is
+    /// `"org.jitsi.sdk.recording"` with `code` 2 (not enough space to start), 3 (stopped
+    /// itself because free space ran low) or 1 (anything else).
     @objc optional func jitsiDidFinishLocalRecording(_ fileURL: NSURL?, error: NSError?)
 }
 

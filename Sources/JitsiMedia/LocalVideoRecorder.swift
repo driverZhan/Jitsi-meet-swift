@@ -5,6 +5,7 @@ import CoreImage
 import CoreVideo
 import Foundation
 import JitsiCore
+import os
 
 /// Mach host clock, the same domain as `AudioTimeStamp.mHostTime`. File-scope on purpose:
 /// the audio thread reads it, so it must not inherit `@MainActor` from the recorder.
@@ -43,6 +44,8 @@ enum HostClock {
 /// broadcast session at a time); this recorder does not start or stop a broadcast.
 @MainActor
 public final class LocalVideoRecorder {
+    private static let log = Logger(subsystem: "org.jitsi.sdk", category: "local-recording")
+
     private let configuration: LocalRecordingConfiguration
     private let layoutProvider: @Sendable () -> [RecordingTile]
 
@@ -62,6 +65,27 @@ public final class LocalVideoRecorder {
     private var lastVideoPTS: CMTime = .zero
 
     public private(set) var state: LocalRecordingState = .idle
+
+    /// Fires once when the recorder stops itself — the disk is nearly full or the writer
+    /// already failed — instead of waiting for an append to keep failing. `url` is non-nil
+    /// when a playable file was finalized; `error` says why it stopped. A host that calls
+    /// `stop()` itself receives the same outcome from that call and never sees this closure
+    /// twice.
+    public var onInterruption: (@MainActor (URL?, LocalRecordingError) -> Void)?
+
+    private var interruptionTask: Task<Void, Never>?
+    private var interruptionOutcome: (URL?, LocalRecordingError)?
+    private(set) var appendedVideoFrames = 0
+    private var lastStorageCheck = Date.distantPast
+
+    /// The file the recorder writes. The container decides the extension, so an `.mp4` name
+    /// passed in becomes `.mov` while fragmented writing is on; `stop()` returns this URL.
+    private var outputURL: URL {
+        RecordingFileNaming.outputURL(
+            configuration.outputURL,
+            fragmentInterval: configuration.fragmentInterval
+        )
+    }
 
     public init(
         configuration: LocalRecordingConfiguration,
@@ -91,21 +115,44 @@ public final class LocalVideoRecorder {
             audioSource = source
         }
 
-        try? FileManager.default.removeItem(at: configuration.outputURL)
+        try prepareOutputDirectory()
+        try RecordingStorage.requireSpaceToStart(
+            videoBitrate: configuration.videoBitrate,
+            at: outputURL,
+            limits: configuration.storageLimits
+        )
+        Self.removeOutputFiles(for: outputURL)
+        appendedVideoFrames = 0
+        interruptionOutcome = nil
+        lastStorageCheck = .distantPast
 
         let startHostTime = HostClock.now
-        let writer = try AVAssetWriter(url: configuration.outputURL, fileType: .mp4)
-        let codec: AVVideoCodecType = configuration.codec == .h264 ? .h264 : .hevc
-        let settings: [String: Any] = [
-            AVVideoCodecKey: codec,
-            AVVideoWidthKey: Int(configuration.canvasSize.width),
-            AVVideoHeightKey: Int(configuration.canvasSize.height),
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: configuration.videoBitrate,
-                AVVideoExpectedSourceFrameRateKey: configuration.frameRate,
-                AVVideoMaxKeyFrameIntervalKey: configuration.frameRate * 2,
-            ],
-        ]
+        // Fragmented output only works reliably in a QuickTime container; see
+        // `RecordingFileNaming.fileExtension(forFragmentInterval:)`.
+        let writer = try AVAssetWriter(
+            url: RecordingFileNaming.partialURL(for: outputURL),
+            fileType: configuration.fragmentInterval > 0 ? .mov : .mp4
+        )
+        if configuration.fragmentInterval > 0 {
+            // Fragment writing keeps a readable index on disk while recording; see
+            // `LocalRecordingConfiguration.fragmentInterval`.
+            writer.movieFragmentInterval = CMTime(
+                seconds: configuration.fragmentInterval,
+                preferredTimescale: 600
+            )
+        }
+        var settings = RecordingVideoSettings.make(
+            codec: configuration.codec,
+            width: Int(configuration.canvasSize.width),
+            height: Int(configuration.canvasSize.height),
+            videoBitrate: configuration.videoBitrate,
+            frameRate: configuration.frameRate
+        )
+        // HEVC is not encodable for every canvas size on every device; degrade to H.264
+        // instead of failing the recording.
+        settings = RecordingVideoSettings.applyingFallback(settings, writer: writer) { message in
+            Self.log.notice("\(message, privacy: .public)")
+        }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -130,6 +177,10 @@ public final class LocalVideoRecorder {
             throw LocalRecordingError.writerFailed(writer.error?.localizedDescription ?? "startWriting failed")
         }
         writer.startSession(atSourceTime: .zero)
+        // The codec can differ from `configuration.codec` after a fallback, so log what the
+        // file actually gets.
+        Self.log.notice(
+            "local writer \(Int(self.configuration.canvasSize.width))x\(Int(self.configuration.canvasSize.height)) codec=\(RecordingVideoSettings.codecName(settings), privacy: .public) bitrate=\(self.configuration.videoBitrate, privacy: .public) fps=\(self.configuration.frameRate, privacy: .public) preset=\(self.configuration.quality.summary, privacy: .public)")
 
         self.writer = writer
         self.videoInput = input
@@ -163,8 +214,19 @@ public final class LocalVideoRecorder {
         }
     }
 
-    /// Finishes the file and returns its URL. Safe to call once; further calls throw.
+    /// Finishes the file and returns its URL. Safe to call once; further calls throw. When the
+    /// recorder already stopped itself, this call returns (or throws) that outcome instead of
+    /// finalizing a second time.
     public func stop() async throws -> URL {
+        if let interruptionTask {
+            await interruptionTask.value
+            self.interruptionTask = nil
+            if let (url, error) = interruptionOutcome {
+                interruptionOutcome = nil
+                guard let url else { throw error }
+                return url
+            }
+        }
         guard state == .recording else { throw LocalRecordingError.notRecording }
         state = .finishing
 
@@ -182,15 +244,27 @@ public final class LocalVideoRecorder {
         if activeWriter?.status == .failed {
             let message = activeWriter?.error?.localizedDescription ?? "unknown writer failure"
             reset()
+            // The `.part` stays behind on purpose: it is what a recovery tool needs.
             throw LocalRecordingError.writerFailed(message)
         }
+        // Publish the final name only after the index is on disk, so a finished file in the
+        // directory always means "complete".
+        do {
+            try promotePartialFile()
+        } catch {
+            reset()
+            throw error
+        }
         reset()
-        return configuration.outputURL
+        return outputURL
     }
 
     /// Aborts without producing a usable file.
     public func cancel() {
-        guard state == .recording else { return }
+        guard state == .recording || interruptionTask != nil else { return }
+        interruptionTask?.cancel()
+        interruptionTask = nil
+        interruptionOutcome = nil
         state = .idle
         pumpTask?.cancel()
         pumpTask = nil
@@ -201,7 +275,43 @@ public final class LocalVideoRecorder {
         audioWriter?.cancel()
         writer?.cancelWriting()
         reset()
-        try? FileManager.default.removeItem(at: configuration.outputURL)
+        Self.removeOutputFiles(for: outputURL)
+    }
+
+    /// The configured directory may be brand new (per-meeting folder); failing here must be a
+    /// recording error, not an `AVAssetWriter` throw.
+    private func prepareOutputDirectory() throws {
+        do {
+            try FileManager.default.createDirectory(
+                at: outputURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            throw LocalRecordingError.outputUnavailable(error.localizedDescription)
+        }
+    }
+
+    private static func removeOutputFiles(for outputURL: URL) {
+        let manager = FileManager.default
+        try? manager.removeItem(at: outputURL)
+        try? manager.removeItem(at: RecordingFileNaming.partialURL(for: outputURL))
+    }
+
+    /// Renames `x.mov.part` / `x.mp4.part` to its final name, so every finished file in the
+    /// directory is a movie that was closed properly.
+    private func promotePartialFile() throws {
+        let manager = FileManager.default
+        let partial = RecordingFileNaming.partialURL(for: outputURL)
+        guard manager.fileExists(atPath: partial.path) else {
+            throw LocalRecordingError.writerFailed("no file was written")
+        }
+        try? manager.removeItem(at: outputURL)
+        do {
+            try manager.moveItem(at: partial, to: outputURL)
+        } catch {
+            throw LocalRecordingError.writerFailed(
+                "cannot finalize the recording: \(error.localizedDescription)")
+        }
     }
 
     private func reset() {
@@ -211,6 +321,7 @@ public final class LocalVideoRecorder {
         audioWriter = nil
         startHostTime = 0
         lastVideoPTS = .zero
+        appendedVideoFrames = 0
         if state != .idle { state = .idle }
     }
 
@@ -227,6 +338,9 @@ public final class LocalVideoRecorder {
     /// One output frame. Reads the current layout, starts consumers for newly visible tracks,
     /// then composites the newest buffered frame of each tile into a single pixel buffer.
     private func tick() {
+        // The pump can fire once more while the movie is being closed; appending then would
+        // turn a graceful stop into a writer failure.
+        guard state == .recording else { return }
         let tiles = layoutProvider()
         for tile in tiles where consumerTasks[tile.trackID] == nil {
             guard let engine = upstream else { continue }
@@ -276,7 +390,81 @@ public final class LocalVideoRecorder {
             pts = CMTimeAdd(lastVideoPTS, CMTime(value: 1, timescale: CMTimeScale(configuration.frameRate)))
         }
         lastVideoPTS = pts
-        adaptor.append(destination, withPresentationTime: pts)
+        // A failed writer never becomes ready again, so check it explicitly; a not-ready input
+        // is normal backpressure and must not be mistaken for a write failure.
+        if let writer, writer.status == .failed {
+            interrupt(.writerFailed(writer.error?.localizedDescription ?? "the writer failed"))
+            return
+        }
+        guard let videoInput, videoInput.isReadyForMoreMediaData else { return }
+        if adaptor.append(destination, withPresentationTime: pts) {
+            appendedVideoFrames += 1
+            checkStorageIfNeeded()
+        } else {
+            // A failed append means the disk is full or the writer died: stop now instead of
+            // pretending the recording still runs.
+            interrupt(.writerFailed(writer?.error?.localizedDescription ?? "frame append failed"))
+        }
+    }
+
+    // MARK: - Automatic stop
+
+    /// Stops from inside the recorder: free space crossed the low-water mark or the writer
+    /// failed. Runs the same finalization as `stop()` and reports through `onInterruption`.
+    func interrupt(_ reason: LocalRecordingError) {
+        guard state == .recording, interruptionTask == nil else { return }
+        state = .finishing
+        interruptionTask = Task { @MainActor [weak self] in
+            await self?.finishForInterruption(reason)
+        }
+    }
+
+    private func finishForInterruption(_ reason: LocalRecordingError) async {
+        pumpTask?.cancel()
+        pumpTask = nil
+        for task in consumerTasks.values { task.cancel() }
+        consumerTasks.removeAll()
+        upstream = nil
+        detachAudioTap()
+        audioWriter?.finish()
+        videoInput?.markAsFinished()
+        let activeWriter = writer
+        await activeWriter?.finishWriting()
+
+        // `cancel()` may have run while the writer was closing; then nothing is published.
+        let stillWanted = state == .finishing
+        var failure = reason
+        var finalURL: URL?
+        if let activeWriter, activeWriter.status == .failed {
+            failure = .writerFailed(
+                activeWriter.error?.localizedDescription ?? "the writer failed")
+        } else if stillWanted, appendedVideoFrames > 0 {
+            do {
+                try promotePartialFile()
+                finalURL = outputURL
+            } catch {
+                failure = .writerFailed(error.localizedDescription)
+            }
+        }
+        reset()
+        guard stillWanted else { return }
+        interruptionOutcome = (finalURL, failure)
+        let handler = onInterruption
+        onInterruption = nil
+        handler?(finalURL, failure)
+    }
+
+    /// Checks free space once a second while frames are being written, so the recorder stops
+    /// with a finished file instead of exhausting the volume frame by frame.
+    private func checkStorageIfNeeded() {
+        guard interruptionTask == nil else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastStorageCheck) >= 1 else { return }
+        lastStorageCheck = now
+        let lowWater = configuration.storageLimits.lowWaterMark(videoBitrate: configuration.videoBitrate)
+        guard let available = RecordingStorage.availableBytes(at: outputURL), available < lowWater
+        else { return }
+        interrupt(.storageLow(available: available))
     }
 
     /// Applies rotation, scales the source into the target rectangle and places it in

@@ -462,10 +462,46 @@ SWIFT_CLASS("_TtC6LJMeet18JitsiMeetingTiming")
 + (nonnull instancetype)new SWIFT_UNAVAILABLE_MSG("-init is unavailable");
 @end
 
+/// Quality preset for <code>start…Recording</code>’s video track, mirroring <code>RecordingQuality</code>.
+/// The frame rate is a cap and the bitrate is an average, so a still screen writes far less
+/// than the nominal figure. <code>.efficiency</code> needs HEVC: on a device without it the recorder logs
+/// and falls back to H.264 with <code>.balanced</code>’s bitrate, so the file is still valid. Change the
+/// preset before <code>start…Recording</code>; an in-flight recording keeps what it started with.
+typedef SWIFT_ENUM(NSInteger, JitsiRecordingQuality, closed) {
+/// H.264, 6 Mbps, 24 fps: the historical setting, largest files, plays everywhere.
+  JitsiRecordingQualityFidelity = 0,
+/// H.264 High with B frames, 3.5 Mbps, 15 fps: the default.
+  JitsiRecordingQualityBalanced = 1,
+/// HEVC, 3.5 Mbps, 15 fps; falls back to H.264 where HEVC is unavailable.
+  JitsiRecordingQualityEfficiency = 2,
+};
+
+/// Free-space policy for <code>start…Recording</code>, in the units a host can reason about: bytes.
+/// <code>JitsiSDK.recordingStorageLimits</code> starts from <code>standard</code> and is read again for every
+/// recording. Both thresholds are <code>max(floor, bitrate × headroom)</code>, so <code>.fidelity</code>’s 6 Mbps
+/// asks for more room than the 3.5 Mbps default. Set the headroom seconds to 0 for flat byte
+/// thresholds that ignore the bitrate; set a floor to 0 to disable that check entirely.
+SWIFT_CLASS("_TtC6LJMeet27JitsiRecordingStorageLimits")
+@interface JitsiRecordingStorageLimits : NSObject
+/// Refuse to start below this many bytes (with the bitrate headroom applied).
+@property (nonatomic) int64_t minimumStartBytes;
+/// Stop the recording — keeping the file — below this many bytes.
+@property (nonatomic) int64_t minimumLowWaterBytes;
+/// Footage in seconds the start check insists on.
+@property (nonatomic) int64_t startHeadroomSeconds;
+/// Footage in seconds the low-water mark leaves room for.
+@property (nonatomic) int64_t lowWaterHeadroomSeconds;
+- (nonnull instancetype)initWithMinimumStartBytes:(int64_t)minimumStartBytes minimumLowWaterBytes:(int64_t)minimumLowWaterBytes startHeadroomSeconds:(int64_t)startHeadroomSeconds lowWaterHeadroomSeconds:(int64_t)lowWaterHeadroomSeconds OBJC_DESIGNATED_INITIALIZER;
+/// 200 MB / four minutes to start, 100 MB / 30 seconds to keep running.
++ (JitsiRecordingStorageLimits * _Nonnull)standard SWIFT_WARN_UNUSED_RESULT;
+- (nonnull instancetype)init SWIFT_UNAVAILABLE;
++ (nonnull instancetype)new SWIFT_UNAVAILABLE_MSG("-init is unavailable");
+@end
+
 @protocol JitsiSDKDelegate;
+@class NSURL;
 @class UIView;
 @class NSError;
-@class NSURL;
 /// Objective-C entry point.
 /// This type is <code>@objc</code>, so the packaged framework ships a generated
 /// <code>JitsiMeetSDK-Swift.h</code> and a Swift modulemap; an ObjC app uses it through
@@ -498,6 +534,35 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// While in a call, switch with <code>setAudioOutputRoute:completion:</code>; anything other than
 /// <code>.receiver</code> falls back to <code>.speaker</code>.
 @property (nonatomic) enum JitsiAudioOutputRoute preferredAudioOutput;
+/// Directory local and screen recordings are written to. Nil (default) keeps the
+/// historical <code>Library/Caches</code> location; a per-meeting folder such as
+/// <code>Documents/Recordings/<meetingID></code> is the usual choice. Created on demand and read
+/// again for every <code>start…Recording</code>, so it can change between recordings. Kept outside
+/// Caches when the files must survive the system’s cache eviction.
+@property (nonatomic, copy) NSURL * _Nullable recordingDirectory;
+/// Movie-fragment interval in seconds used by both recorders. Default 2 keeps a crashed
+/// recording playable up to its last fragment (the index is on disk while recording, not
+/// only at <code>finishWriting</code>); <code>0</code> restores the old single-<code>moov</code> behaviour, whose crashed
+/// files are unplayable. Keep it at or above the keyframe interval (2 s at 24 fps) so no
+/// extra sync samples are forced.
+/// Fragmented files are written as <code>.mov</code>: <code>AVAssetWriter</code>’s fragmented MP4 fails at random
+/// under realtime load. <code>0</code> writes the legacy <code>.mp4</code>. Change it before <code>start…Recording</code>;
+/// an in-flight recording keeps the container it started with.
+@property (nonatomic) NSTimeInterval recordingFragmentInterval;
+/// Free-space policy used by <code>start…Recording</code>; see <code>JitsiRecordingStorageLimits</code>. Defaults
+/// to 200 MB / four minutes to start and 100 MB / 30 seconds to keep running, and is read
+/// again for every recording, so it can change between them.
+@property (nonatomic, strong) JitsiRecordingStorageLimits * _Nonnull recordingStorageLimits;
+/// Quality preset for both recorders’ video track; see <code>JitsiRecordingQuality</code>. Defaults to
+/// <code>.balanced</code> (H.264 High 3.5 Mbps @15 fps); <code>.fidelity</code> restores the old 6 Mbps @24 fps
+/// and <code>.efficiency</code> switches to HEVC. Read again for every <code>start…Recording</code>.
+@property (nonatomic) enum JitsiRecordingQuality recordingQuality;
+/// Overrides <code>recordingQuality</code>‘s bitrate, in bits per second. <code>0</code> (default) uses the
+/// preset’s value. Read again for every <code>start…Recording</code>.
+@property (nonatomic) NSInteger recordingVideoBitrate;
+/// Overrides <code>recordingQuality</code>‘s frame-rate cap. <code>0</code> (default) uses the preset’s value.
+/// Read again for every <code>start…Recording</code>.
+@property (nonatomic) NSInteger recordingFrameRate;
 @property (nonatomic, readonly) BOOL isConnected;
 @property (nonatomic, readonly) BOOL isJoined;
 /// True while a breakout switch runs; the room is leaving one MUC and joining the other.
@@ -753,24 +818,46 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 - (void)joinLobbyWithDisplayName:(NSString * _Nonnull)displayName email:(NSString * _Nonnull)email completion:(void (^ _Nonnull)(NSError * _Nullable))completion;
 /// Whether a local recording is running.
 @property (nonatomic, readonly) BOOL isLocalRecording;
-/// Records the conference board to an MP4 in the app’s caches directory: the local
-/// self-view as the stage, remote videos in a grid. When the engine was bootstrapped with
+/// Records the conference board to a movie in <code>recordingDirectory</code> (default:
+/// <code>Library/Caches</code>): the local self-view as the stage, remote videos in a grid. Files are
+/// named <code><meetingID>-recording-<yyyyMMdd-HHmmss>.mov</code> (<code>.mp4</code> when
+/// <code>recordingFragmentInterval</code> is 0), so several recordings of the same meeting stay
+/// grouped and never overwrite each other. When the engine was bootstrapped with
 /// <code>useCustomAudioDevice</code>, the mixed microphone + remote audio is written as an AAC track;
-/// otherwise the file is video-only.
+/// otherwise the file is video-only. Video settings come from <code>recordingQuality</code> (default
+/// <code>.balanced</code>: H.264 High 3.5 Mbps @15 fps), with <code>recordingVideoBitrate</code> /
+/// <code>recordingFrameRate</code> as per-field overrides.
 /// The finished URL arrives at <code>JitsiSDKDelegate.jitsiDidFinishLocalRecording:error:</code> and
-/// at the stop completion. Leaving the call cancels the recording and deletes the file.
+/// at the stop completion. Both fire only after <code>finishWriting</code> completed and the file was
+/// renamed from <code>.part</code> to its final name; starting a recording never calls back. Leaving the
+/// call cancels the recording and deletes the file.
 - (void)startLocalRecordingWithCompletion:(void (^ _Nonnull)(NSError * _Nullable))completion;
 /// Finishes the file and reports its URL. <code>fileURL</code> is nil when the writer failed.
 - (void)stopLocalRecordingWithCompletion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
 /// Whether a ReplayKit screen recording is running.
 @property (nonatomic, readonly) BOOL isScreenRecording;
 /// Records what the app shows, exactly as the user sees it. Audio still comes from the
-/// injected audio device (mixed microphone + remote), so the file is one MP4 with screen
+/// injected audio device (mixed microphone + remote), so the file is one movie with screen
 /// video and a 48 kHz AAC track. Needs a foreground app and a real device.
-/// <code>jitsiDidFinishLocalRecording:error:</code> and the stop completion both receive the URL.
+/// Video settings come from <code>recordingQuality</code> (default <code>.balanced</code>: H.264 High 3.5 Mbps
+/// @15 fps); <code>.fidelity</code> restores the old 6 Mbps @24 fps, and <code>.efficiency</code> asks for HEVC,
+/// falling back to H.264 with a log line when the device cannot encode it.
+/// <code>recordingVideoBitrate</code> / <code>recordingFrameRate</code> override single fields of the preset.
+/// The file is named <code><meetingID>-screen-<yyyyMMdd-HHmmss>.mov</code> (<code>.mp4</code> when
+/// <code>recordingFragmentInterval</code> is 0) and lands in <code>recordingDirectory</code> (default
+/// <code>Library/Caches</code>). Only <code>stopScreenRecording</code> finishes the file and reports it: <code>start</code>
+/// never calls <code>jitsiDidFinishLocalRecording:error:</code>, and leaving the call cancels the
+/// recording without a callback. The stop completion and the delegate both fire after the
+/// movie is finished and renamed from <code>.part</code> to its final name.
 - (void)startScreenRecordingWithCompletion:(void (^ _Nonnull)(NSError * _Nullable))completion;
 /// Finishes the screen recording and reports its URL.
 - (void)stopScreenRecordingWithCompletion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
+/// <code>.part</code> files an interrupted recording left behind (crash, force-quit, OOM kill), in
+/// <code>recordingDirectory</code>, newest first. They are never produced by a normal stop: a
+/// finished file is renamed away from <code>.part</code>, so anything still <code>.part</code> did not complete and is a
+/// recovery candidate. Nothing is deleted automatically — hand them to the user or a
+/// recovery tool.
+@property (nonatomic, readonly, copy) NSArray<NSURL *> * _Nonnull recoverableRecordingFiles;
 /// Publishes a presence property. The value must be a JSON string, number, boolean or
 /// array of strings; anything else is rejected by the JS boundary.
 - (void)setLocalParticipantProperty:(NSString * _Nonnull)name value:(id _Nonnull)value completion:(void (^ _Nonnull)(NSError * _Nullable))completion;
@@ -929,6 +1016,16 @@ SWIFT_PROTOCOL_NAMED("JitsiSDKDelegate")
 - (void)jitsiDidJoinMeetingTiming:(JitsiMeetingTiming * _Nonnull)timing;
 /// A local recording finished. <code>fileURL</code> is nil when it failed; the stop completion
 /// receives the same result.
+/// Fires once, from <code>stopLocalRecording</code> / <code>stopScreenRecording</code>, after <code>finishWriting</code>
+/// returned and the file was renamed from <code>.part</code> to its final name — never on start, and
+/// not when leaving the call cancels the recording (that path deletes the file, and any
+/// <code>.part</code> left by a crash shows up in <code>JitsiSDK.recoverableRecordingFiles</code> instead).
+/// Also fires when the recorder stops itself because free space ran out or the writer
+/// failed. In that case <code>fileURL</code> and <code>error</code> may both be non-nil: the recorder closes the
+/// movie it has (so the file is playable) and reports why it stopped early. Treat the pair
+/// as “saved, but stopped for this reason”. <code>error.domain</code> is
+/// <code>"org.jitsi.sdk.recording"</code> with <code>code</code> 2 (not enough space to start), 3 (stopped
+/// itself because free space ran low) or 1 (anything else).
 - (void)jitsiDidFinishLocalRecording:(NSURL * _Nullable)fileURL error:(NSError * _Nullable)error;
 @end
 
