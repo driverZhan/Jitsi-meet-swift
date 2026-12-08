@@ -1638,6 +1638,8 @@ static UIImage *SymbolImage(NSString *name) {
         NSString *filePath = [dir stringByAppendingPathComponent:fileName];
     
         
+        
+        
         [sdk startScreenRecordingWithAppendingTo:[NSURL fileURLWithPath:filePath] completion:^(NSURL * _Nullable url, NSError * _Nullable error) {
             weakSelf.recordingTransitioning = NO;
             if (error) {
