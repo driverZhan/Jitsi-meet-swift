@@ -370,9 +370,11 @@ public final class JitsiSDK: NSObject {
     /// files are unplayable. Keep it at or above the keyframe interval (2 s at 24 fps) so no
     /// extra sync samples are forced.
     ///
-    /// Fragmented files are written as `.mov`: `AVAssetWriter`'s fragmented MP4 fails at random
-    /// under realtime load. `0` writes the legacy `.mp4`. Change it before `start…Recording`;
-    /// an in-flight recording keeps the container it started with.
+    /// Fragmented files are written as `.mov` **under their final name from the start**, so a
+    /// force-quit leaves a file the system can open (iOS refuses to open a `.part` extension).
+    /// `AVAssetWriter`'s fragmented MP4 fails at random under realtime load, so `0` writes the
+    /// legacy `.mp4`, which is hidden behind `.part` until `finishWriting`. Change it before
+    /// `start…Recording`; an in-flight recording keeps the container it started with.
     public var recordingFragmentInterval: TimeInterval = 2
     /// Free-space policy used by `start…Recording`; see `JitsiRecordingStorageLimits`. Defaults
     /// to 200 MB / four minutes to start and 100 MB / 30 seconds to keep running, and is read
@@ -1850,27 +1852,54 @@ public final class JitsiSDK: NSObject {
     /// `recordingFrameRate` as per-field overrides.
     ///
     /// The finished URL arrives at `JitsiSDKDelegate.jitsiDidFinishLocalRecording:error:` and
-    /// at the stop completion. Both fire only after `finishWriting` completed and the file was
-    /// renamed from `.part` to its final name; starting a recording never calls back. Leaving the
-    /// call cancels the recording and deletes the file.
-    public func startLocalRecording(completion: @escaping (NSError?) -> Void) {
+    /// at the stop completion. Both fire only after `finishWriting` completed. The start
+    /// completion reports the file name up front (`fileURL.lastPathComponent`, resolved to the
+    /// `.mov` / `.mp4` the writer actually uses) — the same URL the stop reports. The file
+    /// already carries that final name while it is being recorded, so a force-quit leaves a
+    /// playable movie in `recordingDirectory` (up to the last flushed fragment); a
+    /// non-fragmented recording waits at `….mp4.part` until it is finished. Leaving the call
+    /// cancels the recording and deletes the file.
+    public func startLocalRecording(completion: @escaping (NSURL?, NSError?) -> Void) {
+        startLocalRecording(appendingTo: nil, completion: completion)
+    }
+
+    /// Records the conference board into `fileURL` — the movie the host names — and appends to
+    /// it when it already holds footage.
+    ///
+    /// A non-nil `fileURL` is used verbatim: no timestamped name in `recordingDirectory`, no
+    /// `.mov` / `.mp4` rewriting. A missing or empty file is an ordinary recording into that
+    /// path. When the file already has content the session is recorded into a sidecar
+    /// `<fileURL>.part` and concatenated onto the existing movie at stop, so one file grows
+    /// across sessions instead of overwriting. The earlier footage is untouched until that merge
+    /// succeeds — a crash leaves it intact and the new footage in the `.part`
+    /// (`recoverableRecordingFiles`).
+    ///
+    /// A nil `fileURL` is the same as `startLocalRecording(completion:)`: the name is generated
+    /// in `recordingDirectory` (`<meetingID>-recording-<yyyyMMdd-HHmmss>` with the extension the
+    /// fragment setting implies, `.mov` unless `recordingFragmentInterval` is 0) and nothing is
+    /// appended to. Audio, quality, free-space policy and callbacks are identical either way.
+    public func startLocalRecording(
+        appendingTo fileURL: URL?,
+        completion: @escaping (NSURL?, NSError?) -> Void
+    ) {
         guard conference != nil else {
-            completion(Self.recordingError("Join a conference before recording."))
+            completion(nil, Self.recordingError("Join a conference before recording."))
             return
         }
         guard localRecording == nil else {
-            completion(Self.recordingError("A local recording is already running."))
+            completion(nil, Self.recordingError("A local recording is already running."))
             return
         }
         let canvas = CGSize(width: 1280, height: 720)
         let recording = JitsiLocalRecording(
-            outputURL: recordingOutputURL(kind: .local),
+            outputURL: fileURL ?? recordingOutputURL(kind: .local),
             canvas: canvas,
             quality: recordingQuality.value,
             videoBitrate: recordingVideoBitrate > 0 ? recordingVideoBitrate : nil,
             frameRate: recordingFrameRate > 0 ? recordingFrameRate : nil,
             fragmentInterval: recordingFragmentInterval,
-            storageLimits: recordingStorageLimits.value
+            storageLimits: recordingStorageLimits.value,
+            appendsToExistingFile: fileURL != nil
         ) { [weak self] in
             self?.recordingTiles(canvas: canvas) ?? []
         }
@@ -1885,9 +1914,9 @@ public final class JitsiSDK: NSObject {
             do {
                 try await recording.start(audio: JitsiMeet.shared.config.useCustomAudioDevice)
                 self.localRecording = recording
-                completion(nil)
+                completion(recording.fileURL as NSURL, nil)
             } catch {
-                completion(Self.nsError(error))
+                completion(nil, Self.nsError(error))
             }
         }
     }
@@ -1948,27 +1977,50 @@ public final class JitsiSDK: NSObject {
     ///
     /// The file is named `<meetingID>-screen-<yyyyMMdd-HHmmss>.mov` (`.mp4` when
     /// `recordingFragmentInterval` is 0) and lands in `recordingDirectory` (default
-    /// `Library/Caches`). Only `stopScreenRecording` finishes the file and reports it: `start`
-    /// never calls `jitsiDidFinishLocalRecording:error:`, and leaving the call cancels the
-    /// recording without a callback. The stop completion and the delegate both fire after the
-    /// movie is finished and renamed from `.part` to its final name.
-    public func startScreenRecording(completion: @escaping (NSError?) -> Void) {
+    /// `Library/Caches`). The start completion reports that file up front
+    /// (`fileURL.lastPathComponent`) and only then does the capture run; `stopScreenRecording`
+    /// finishes it and reports the same URL at its completion and at
+    /// `jitsiDidFinishLocalRecording:error:`. Leaving the call cancels the recording without a
+    /// callback. A fragmented movie already lives under its final name while recording; a
+    /// non-fragmented one waits at `….mp4.part` until it is finished.
+    public func startScreenRecording(completion: @escaping (NSURL?, NSError?) -> Void) {
+        startScreenRecording(appendingTo: nil, completion: completion)
+    }
+
+    /// Records the screen into `fileURL` — the movie the host names — and appends to it when it
+    /// already holds footage.
+    ///
+    /// A non-nil `fileURL` is used verbatim (no timestamped name in `recordingDirectory`, no
+    /// `.mov` / `.mp4` rewriting). A missing or empty file is an ordinary recording into that
+    /// path; a file that already has content is appended to: the session records into a sidecar
+    /// `<fileURL>.part` and merges onto the existing movie at stop, leaving the earlier footage
+    /// untouched until the merge succeeds.
+    ///
+    /// A nil `fileURL` is the same as `startScreenRecording(completion:)`: the name is generated
+    /// in `recordingDirectory` (`<meetingID>-screen-<yyyyMMdd-HHmmss>` with the extension the
+    /// fragment setting implies, `.mov` unless `recordingFragmentInterval` is 0) and nothing is
+    /// appended to. Everything else is identical either way.
+    public func startScreenRecording(
+        appendingTo fileURL: URL?,
+        completion: @escaping (NSURL?, NSError?) -> Void
+    ) {
         guard conference != nil else {
-            completion(Self.recordingError("Join a conference before recording."))
+            completion(nil, Self.recordingError("Join a conference before recording."))
             return
         }
         guard screenRecorder == nil else {
-            completion(Self.recordingError("A screen recording is already running."))
+            completion(nil, Self.recordingError("A screen recording is already running."))
             return
         }
         let configuration = ScreenRecordingConfiguration(
-            outputURL: recordingOutputURL(kind: .screen),
+            outputURL: fileURL ?? recordingOutputURL(kind: .screen),
             quality: recordingQuality.value,
             frameRate: recordingFrameRate > 0 ? recordingFrameRate : nil,
             videoBitrate: recordingVideoBitrate > 0 ? recordingVideoBitrate : nil,
             audio: JitsiMeet.shared.config.useCustomAudioDevice ? AudioRecordingOptions() : nil,
             fragmentInterval: recordingFragmentInterval,
-            storageLimits: recordingStorageLimits.value
+            storageLimits: recordingStorageLimits.value,
+            appendsToExistingFile: fileURL != nil
         )
         let recorder = ScreenRecorder(configuration: configuration)
         // Disk-full / writer failure: finalize what ReplayKit already captured and report once.
@@ -1981,10 +2033,10 @@ public final class JitsiSDK: NSObject {
         Task { @MainActor in
             do {
                 try await recorder.start()
-                completion(nil)
+                completion(recorder.fileURL as NSURL, nil)
             } catch {
                 self.screenRecorder = nil
-                completion(Self.nsError(error))
+                completion(nil, Self.nsError(error))
             }
         }
     }
@@ -2020,11 +2072,11 @@ public final class JitsiSDK: NSObject {
         }
     }
 
-    /// `.part` files an interrupted recording left behind (crash, force-quit, OOM kill), in
-    /// `recordingDirectory`, newest first. They are never produced by a normal stop: a
-    /// finished file is renamed away from `.part`, so anything still `.part` did not complete and is a
-    /// recovery candidate. Nothing is deleted automatically — hand them to the user or a
-    /// recovery tool.
+    /// `.part` files an interrupted **non-fragmented** recording left behind (crash,
+    /// force-quit, OOM kill), in `recordingDirectory`, newest first. Fragmented recordings are
+    /// written under their final `.mov` name and stay playable up to their last fragment, so
+    /// they never show up here. A `.part` never comes from a normal stop, and nothing is
+    /// deleted automatically — hand them to the user or a recovery tool.
     public var recoverableRecordingFiles: [NSURL] {
         RecordingFileNaming
             .recoverablePartials(in: recordingOutputDirectory)
@@ -4106,9 +4158,10 @@ public protocol JitsiSDKDelegate: AnyObject {
     /// receives the same result.
     ///
     /// Fires once, from `stopLocalRecording` / `stopScreenRecording`, after `finishWriting`
-    /// returned and the file was renamed from `.part` to its final name — never on start, and
-    /// not when leaving the call cancels the recording (that path deletes the file, and any
-    /// `.part` left by a crash shows up in `JitsiSDK.recoverableRecordingFiles` instead).
+    /// returned — never on start, and not when leaving the call cancels the recording (that
+    /// path deletes the file; a fragmented movie killed by the system stays in
+    /// `recordingDirectory` and is playable up to its last fragment, while a `.part` from a
+    /// crashed non-fragmented recording shows up in `JitsiSDK.recoverableRecordingFiles`).
     ///
     /// Also fires when the recorder stops itself because free space ran out or the writer
     /// failed. In that case `fileURL` and `error` may both be non-nil: the recorder closes the

@@ -179,6 +179,12 @@
   // E2EEContext builds a Worker from `URL.createObjectURL(new Blob([source]))`, so a
   // same-thread Worker implementation is enough to load that code path; it runs the
   // worker source in this context instead of a second thread.
+  //
+  // `URL` has to be constructible as well: lib-jitsi-meet's `ResumeTask.resumeConnection()`
+  // does `new URL(serviceUrl)` to splice the XEP-0198 `previd` token into the WebSocket URL,
+  // and the Jingle parser reads `.hostname` off the colibri-ws URL. A plain namespace object
+  // only served `createObjectURL` and made those calls throw, which silently killed stream
+  // resume after every dropped XMPP connection.
   // ---------------------------------------------------------------------------
   global.Blob = class Blob {
     constructor(parts, options) {
@@ -224,18 +230,165 @@
     }
   };
 
-  global.URL = {
-    createObjectURL(blob) {
+  const URL_PATTERN = /^(?:([a-zA-Z][\w+.-]*):)?(?:\/\/([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/;
+
+  /** `[userinfo@]host[:port]` → the pieces a WHATWG URL exposes separately. */
+  function splitAuthority(authority) {
+    let rest = String(authority || '');
+    let username = '';
+    let password = '';
+    const at = rest.lastIndexOf('@');
+    if (at >= 0) {
+      const userinfo = rest.slice(0, at);
+      rest = rest.slice(at + 1);
+      const colon = userinfo.indexOf(':');
+      username = colon < 0 ? userinfo : userinfo.slice(0, colon);
+      password = colon < 0 ? '' : userinfo.slice(colon + 1);
+    }
+    let hostname = rest;
+    let port = '';
+    const withPort = /^(\[[^\]]*\]|[^:]*):(\d*)$/.exec(rest);
+    if (withPort) {
+      hostname = withPort[1];
+      port = withPort[2];
+    }
+    return { username, password, hostname: hostname.toLowerCase(), port };
+  }
+
+  class URL {
+    constructor(input, base) {
+      let text = String(input);
+      if (!/^[a-zA-Z][\w+.-]*:/.test(text)) {
+        // lib-jitsi-meet only builds absolute URLs; resolving against the base (or the
+        // synthetic location) just keeps relative input from throwing.
+        const reference = base === undefined
+          ? String((global.location && global.location.href) || 'https://localhost/')
+          : String(base);
+        const origin = URL_PATTERN.exec(reference) || [];
+        const protocol = origin[1] || 'https';
+        const authority = origin[2] || 'localhost';
+        const pathname = origin[3] || '/';
+        if (text.indexOf('//') === 0) {
+          text = protocol + ':' + text;
+        } else if (text.charAt(0) === '/') {
+          text = protocol + '://' + authority + text;
+        } else if (text.charAt(0) === '?' || text.charAt(0) === '#') {
+          text = protocol + '://' + authority + pathname + text;
+        } else {
+          text = protocol + '://' + authority + pathname.slice(0, pathname.lastIndexOf('/') + 1) + text;
+        }
+      }
+      const parts = URL_PATTERN.exec(text) || [];
+      const authority = splitAuthority(parts[2]);
+      this.__protocol = (parts[1] || 'https') + ':';
+      this.__username = authority.username;
+      this.__password = authority.password;
+      this.__hostname = authority.hostname;
+      this.__port = authority.port;
+      this.__pathname = parts[3] || '/';
+      this.__search = parts[4] || '';
+      this.__hash = parts[5] || '';
+    }
+
+    get protocol() {
+      return this.__protocol;
+    }
+
+    set protocol(value) {
+      this.__protocol = String(value || 'https').replace(/:$/, '') + ':';
+    }
+
+    get username() {
+      return this.__username;
+    }
+
+    get password() {
+      return this.__password;
+    }
+
+    get hostname() {
+      return this.__hostname;
+    }
+
+    set hostname(value) {
+      this.__hostname = String(value || '').toLowerCase();
+    }
+
+    get port() {
+      return this.__port;
+    }
+
+    set port(value) {
+      this.__port = String(value === undefined || value === null ? '' : value).replace(/^:/, '');
+    }
+
+    get host() {
+      return this.__port ? this.__hostname + ':' + this.__port : this.__hostname;
+    }
+
+    get origin() {
+      return this.__protocol + '//' + this.host;
+    }
+
+    get pathname() {
+      return this.__pathname;
+    }
+
+    set pathname(value) {
+      const text = String(value === undefined || value === null ? '' : value);
+      this.__pathname = !text || text.charAt(0) === '/' ? text : '/' + text;
+    }
+
+    get search() {
+      return this.__search ? '?' + this.__search : '';
+    }
+
+    set search(value) {
+      this.__search = String(value === undefined || value === null ? '' : value).replace(/^\?/, '');
+    }
+
+    get hash() {
+      return this.__hash ? '#' + this.__hash : '';
+    }
+
+    set hash(value) {
+      this.__hash = String(value === undefined || value === null ? '' : value).replace(/^#/, '');
+    }
+
+    get href() {
+      return this.toString();
+    }
+
+    toString() {
+      return this.__protocol + '//' + this.host + this.__pathname + this.search + this.hash;
+    }
+
+    toJSON() {
+      return this.toString();
+    }
+
+    static createObjectURL(blob) {
       const url = 'blob:jitsi/' + blobCounter++;
       mediaSources.set(url, blob.__text);
       return url;
-    },
-    revokeObjectURL(url) {
+    }
+
+    static revokeObjectURL(url) {
       mediaSources.delete(url);
-    },
-    parseURL(input) {
-      const match = /^(?:([a-zA-Z][\w+.-]*):)?(?:\/\/([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/
-        .exec(String(input));
+    }
+
+    static canParse(input) {
+      try {
+        new URL(input);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    }
+
+    /** Legacy helper kept for the shim's own callers; not part of WHATWG. */
+    static parseURL(input) {
+      const match = URL_PATTERN.exec(String(input));
       return {
         protocol: (match && match[1] ? match[1] : global.location.protocol).replace(/:$/, ''),
         host: (match && match[2]) || global.location.host,
@@ -244,7 +397,9 @@
         hash: (match && match[5]) || ''
       };
     }
-  };
+  }
+
+  global.URL = URL;
 
   global.Worker = class Worker extends global.EventTarget {
     constructor(scriptURL, options) {

@@ -649,8 +649,8 @@
     on('CONNECTION_FAILED', (error, ...args) => {
       const name = (error && (error.name || String(error))) || 'unknown';
       emit('connectionStatus', { status: 'error', error: name, details: plain(args) });
-      // The lib has exhausted its BOSH retries (deployment is BOSH-only, so stream resume
-      // never applies). The room is gone and only a fresh connect/join recovers it.
+      // The lib has given up on the stream: either its BOSH retries ran out or the XEP-0198
+      // resume attempts failed. The room is gone and only a fresh connect/join recovers it.
       if (name === 'connection.droppedError') {
         // The JitsiConference instance is unusable once the stream is gone: release its
         // tracks and forget it so the next prepare() builds a fresh one for the rejoin.

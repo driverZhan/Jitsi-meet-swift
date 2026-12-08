@@ -670,9 +670,9 @@ xcodebuild test -scheme JitsiMeetSDK-Package -destination 'platform=iOS Simulato
 
 `Frameworks/WebRTC.xcframework` 是随包提交的二进制依赖，缺失时 manifest 解析直接失败（见第 8 节）。
 
-`check-js-shims.swift` 做这几件事：加载全部 shim 并跑 53 条行为断言（DOM/XML、Strophe 的 `:scope`
+`check-js-shims.swift` 做这几件事：加载全部 shim 并跑 59 条行为断言（DOM/XML、Strophe 的 `:scope`
 查询、XML 大小写保留、WebSocket、XHR、fetch、RTCPeerConnection、getUserMedia、`new MediaStream(tracks)`、
-navigator 身份、localStorage、crypto、setTimeout→native、Blob/URL、polls/举手/token 刷新方法表、
+navigator 身份、localStorage、crypto、setTimeout→native、Blob/`new URL(...)`、polls/举手/token 刷新方法表、
 身份 presence 能否在 join 前写入 room 的 presence map），
 其中两条是**异步**的：把 runloop
 泵起来，要求 `__sdkSettle('lib.init')` 真的 resolve、未知方法真的 reject——同步断言看不见一条永不落地的 Promise；
@@ -1604,6 +1604,10 @@ Window → Devices and Simulators 等 “Preparing” 结束 → 重启 iPhone �
 `useCustomAudioDevice` 打开时请求音频）和 ObjC 门面的
 `JitsiSDK.startLocalRecording` / `stopLocalRecording`（完成后回调
 `jitsiDidFinishLocalRecording:error:`，文件落在 App 容器的 `Library/Caches/`）。
+`startLocalRecordingWithAppendingTo:completion:` 把同一个文件作为目标并追加新内容，详见 12.6。
+start 的 completion 现在就回传将要写入的文件（`NSURL`，`lastPathComponent` 即文件名，
+扩展名已按分片设置解析成 `.mov` / `.mp4`），与 stop 回传的是同一个 URL；未完成前非分片记录
+停在 `….mp4.part`。
 DemoObjC 控制条上的 Record 按钮走的就是后者；`JITSI_DEMO_RECORD_SECONDS=N` 可让真机
 入会后自动录 N 秒再停，便于无人值守验证。
 
@@ -1629,7 +1633,7 @@ DemoObjC 控制条上的 Record 按钮走的就是后者；`JITSI_DEMO_RECORD_SE
   固定字符串 trace（`idevicesyslog` / `devicectl --console` 都能读，`Logger` 走统一日志，
   真机采集需要 root）。
 
-验证口径：`swift Scripts/check-js-shims.swift` 现在 7 个脚本、53 条行为断言；改动门面或
+验证口径：`swift Scripts/check-js-shims.swift` 现在 7 个脚本、59 条行为断言；改动门面或
 shim 后先跑它，再跑 `./Scripts/build-xcframework.sh`。
 
 ### 12.6 屏幕录制（WYSIWYG）
@@ -1637,8 +1641,10 @@ shim 后先跑它，再跑 `./Scripts/build-xcframework.sh`。
 ObjC 门面另有 `startScreenRecording` / `stopScreenRecording` / `isScreenRecording`：ReplayKit
 录“用户看到的画面”（`Sources/JitsiMedia/ScreenRecorder.swift`），音频仍取注入设备的
 麦克风 + 远端混音，一次写成一个 `.mov`（默认 H.264 High 3.5 Mbps @15 fps + 48 kHz mono AAC），
-文件名为 `<会议ID>-screen-<yyyyMMdd-HHmmss>.mov`，默认放在 `Library/Caches`。停止后 URL 同时经
-`jitsiDidFinishLocalRecording:error:` 和 stop 的 completion 回传。
+文件名为 `<会议ID>-screen-<yyyyMMdd-HHmmss>.mov`，默认放在 `Library/Caches`。start 的 completion
+回传将要写入的文件（`NSURL`，`lastPathComponent` 即文件名），与停止后经
+`jitsiDidFinishLocalRecording:error:` 和 stop 的 completion 回传的 URL 相同；非分片记录在
+停止前停在 `….mp4.part`。
 
 * **画质预设**：`JitsiSDK.recordingQuality`（`JitsiRecordingQuality`，默认 `.balanced`）一次
   决定编码器、帧率上限和平均码率：
@@ -1664,19 +1670,39 @@ ObjC 门面另有 `startScreenRecording` / `stopScreenRecording` / `isScreenReco
   `conference.options.name`（切分组房间后跟着变），保留字母数字与 `-_`，其余字符折叠成
   `-`，超长截到 48 字符；同一秒内的第二次录制追加 `-2`、`-3`，不会覆盖。规则集中在
   `Sources/JitsiCore/RecordingFileNaming.swift`。
-* **分片写入 + `.part` 收尾**：`recordingFragmentInterval` 默认 2 s；2 s 正好等于写入器
+* **分片写入 + 最终文件名**：`recordingFragmentInterval` 默认 2 s；2 s 正好等于写入器
   已有的 `frameRate * 2` 关键帧间隔，所以不额外插同步帧。录制期间索引就落盘，进程被杀时
-  文件仍能播到最后一片。录制先写 `xxx.mov.part`，`finishWriting` 成功后才 rename 成
-  `xxx.mov`——目录里出现的成品文件一定是完整的。
+  文件仍能播到最后一片。**分片录制从第一帧起就写最终文件名 `xxx.mov`**，不写 `.part`：
+  `AVFoundation` 按扩展名选解复用器，`.part` 会直接报 `-11828 Cannot Open`，强杀后目录里
+  看起来就像“没有可播放的视频”。代价是最多丢失最后一个未落盘的分片（≤ 2 s）。
 * **为什么分片用 `.mov` 而不是 `.mp4`**：`AVAssetWriter` 的分片 MP4 在实时压力下会随机
   失败（`AVFoundationErrorDomain -11800` / `OSStatus -16341`，Apple 论坛有同样报告），
   一旦失败整段录制作废；分片 MOV 实测稳定（同一压测 7/7 成功，分片 MP4 0/6）。
   `recordingFragmentInterval = 0` 回到单 `moov` 的 `.mp4`，代价是崩溃后文件不可播。
-* **崩溃残留**：`JitsiSDK.recoverableRecordingFiles` 返回残留的 `.part`（新→旧），不自动删除；
-  需要内容时用同参数的正常文件做模板跑 `untrunc` 一类工具。
+* **单 `moov` 才用 `.part` 收尾**：`recordingFragmentInterval = 0` 的旧容器在
+  `finishWriting` 前不可播，所以先写 `xxx.mp4.part`，成功后才 rename 成 `xxx.mp4`——成品
+  单 `moov` 文件一定是完整的。规则见
+  `Sources/JitsiCore/RecordingFileNaming.swift` 的 `writingURL(_:fragmentInterval:)`。
+* **追加到同一个文件**：`JitsiSDK.startLocalRecordingWithAppendingTo:completion:` /
+  `startScreenRecordingWithAppendingTo:completion:`（Swift 侧是
+  `LocalRecordingConfiguration.appendsToExistingFile` /
+  `ScreenRecordingConfiguration.appendsToExistingFile`）传入的 URL **原样使用**：不再按分片
+  设置改扩展名，也不再生成 `<会议ID>-…-<时间戳>` 的名字。URL 传 `nil` 时回到默认行为：
+  按 `recordingFragmentInterval` 决定扩展名（`.mov`，关分片时 `.mp4`），在 `recordingDirectory`
+  生成 `<会议ID>-recording|-screen-<时间戳>`，同秒第二次录制追加 `-2`，且不做追加合并。文件不存在或为空时就是普通录制，直接写
+  这个路径；文件已有内容时本次录制写进旁边的 `xxx.mov.part`，`stop` 时再和原文件拼接后替换目标
+  （`Sources/JitsiMedia/RecordingFileAppender.swift`）。`AVAssetWriter` 只能新建电影、不能续写，
+  所以“追加”是一次拼接：每种媒体一条合成轨（原文件时间段在前、新片段时间段在后），先按
+  passthrough 导出——只搬编码后的样本，一小时旧素材也只是文件拷贝；两次会话的编码或分辨率不一致时
+  passthrough 拒绝，自动退回重编码。原文件在拼接成功前一个字节都不动，崩溃只丢这一次的新内容
+  （`.part` 仍由 `recoverableRecordingFiles` 报告）；`.part` 扩展名 `AVURLAsset` 打不开
+  （`-11828`），拼接前先改名成临时 `.mov`，失败再改回来。`stop` 要等拼接完成才回调。
+* **崩溃残留**：分片录制被强杀后 `.mov` 本身就能打开，不需要恢复；
+  `JitsiSDK.recoverableRecordingFiles` 只返回 `.part`（来自关闭分片、旧版本，或追加录制里
+  尚未合并的那一段），不自动删除。需要内容时用同参数的正常文件做模板跑 `untrunc` 一类工具。
 * **回调时机**：`jitsiDidFinishLocalRecording:error:` 只在 `stop…Recording` 里、`finishWriting`
-  完成且 rename 之后触发一次。`start` 不回调；退会 / `leave()` / `shutdown()` 会取消录制并
-  删除文件，也不回调（残留的 `.part` 走上面的恢复 API）。
+  完成后触发一次。`start` 不回调；退会 / `leave()` / `shutdown()` 会取消录制并删除文件，
+  也不回调（单 `moov` 录制残留的 `.part` 走上面的恢复 API）。
 * **磁盘不足**：`start…Recording` 先用 `volumeAvailableCapacityForImportantUsage` 预检，不足
   `max(200 MB, 码率 × 4 分钟)` 直接拒绝（`LocalRecordingError.insufficientStorage`，ObjC
   error code 2），不会留下空文件。录制中每秒巡检：低于 `max(100 MB, 码率 × 30 秒)`

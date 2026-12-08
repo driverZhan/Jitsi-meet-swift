@@ -15,10 +15,11 @@ public enum RecordingKind: String, Sendable, Equatable {
 /// in the same second gets `-2`, `-3`… appended, which is what makes "many recordings per
 /// meeting" work without overwriting the previous file.
 ///
-/// The recorder writes to `partial` (`….mov.part` / `….mp4.part`) and renames it to `final`
-/// only after `finishWriting` succeeded. A crash therefore leaves a `.part` file that
-/// `recoverablePartials(in:)` can report, and a finished file in the directory always means
-/// "finished and playable".
+/// A fragmented recording (`fragmentInterval > 0`) is written straight to its final `.mov`:
+/// its index is on disk while the writer runs, so a force-quit leaves a file that plays up to
+/// the last flushed fragment. The legacy single-`moov` container is unplayable until
+/// `finishWriting`, so it is written to `partial` (`….mp4.part`) and renamed only afterwards;
+/// a crash therefore leaves a `.part` that `recoverablePartials(in:)` reports.
 public struct RecordingFileNaming: Sendable {
     /// Prefix used when the caller has no meeting id (prejoin, engine-level recording).
     public static let defaultMeetingID = "meeting"
@@ -95,9 +96,23 @@ public struct RecordingFileNaming: Sendable {
         URL(fileURLWithPath: final.path + ".part")
     }
 
+    /// The URL the writer should be created with.
+    ///
+    /// Fragmented output goes straight to `final`: the moov/moof index is on disk while the
+    /// writer runs, so the file is already playable — and `.part` is an extension
+    /// `AVFoundation` refuses to open (`-11828 Cannot Open`), which made a force-quit look like
+    /// no recording was produced at all. Only the single-`moov` container is hidden behind
+    /// `.part`, because it is unplayable until `finishWriting` and the suffix marks it as a
+    /// salvageable, unfinished file.
+    public static func writingURL(_ final: URL, fragmentInterval: TimeInterval) -> URL {
+        fragmentInterval > 0 ? final : partialURL(for: final)
+    }
+
     /// `.part` files an interrupted recording left behind, newest first. The recorder keeps
-    /// them on purpose: a finished file is renamed to `.mp4`/`.mov`, so anything still `.part`
-    /// did not complete and is a recovery candidate rather than a product file.
+    /// them on purpose: a finished single-`moov` file is renamed to `.mp4`, so anything still
+    /// `.part` did not complete and is a recovery candidate rather than a product file.
+    /// Fragmented recordings never appear here — they are written under their final `.mov`
+    /// name and stay playable after a crash.
     public static func recoverablePartials(
         in directory: URL,
         fileManager: FileManager = .default

@@ -248,6 +248,8 @@ static UIImage *SymbolImage(NSString *name) {
 @property (nonatomic, assign) BOOL autoScreenShareRequested;
 @property (nonatomic, assign) BOOL didStartAutoScreenShare;
 
+@property (nonatomic, assign) NSInteger index;
+
 @end
 
 @implementation ViewController
@@ -1088,6 +1090,9 @@ static UIImage *SymbolImage(NSString *name) {
         [self alert:@"Service URL, XMPP domain and MUC are required."];
         return;
     }
+    
+    
+    [[NSFileManager defaultManager] removeItemAtPath:[self fileDirectory] error:nil];
 
     self.connectButton.enabled = NO;
     self.statusLabel.text = @"Bootstrapping…";
@@ -1113,7 +1118,8 @@ static UIImage *SymbolImage(NSString *name) {
     if (recordDir.length > 0) {
         sdk.recordingDirectory = [NSURL fileURLWithPath:recordDir isDirectory:YES];
     }
-    // `.part` files a crashed recording left behind: the recovery path after a force-quit.
+    // `.part` files a non-fragmented recording left behind: the recovery path after a
+    // force-quit. Fragmented recordings keep their final `.mov` name and stay playable.
     for (NSURL *url in sdk.recoverableRecordingFiles) {
         [self appendLog:[NSString stringWithFormat:@"recoverable recording: %@", url.path]];
     }
@@ -1198,11 +1204,6 @@ static UIImage *SymbolImage(NSString *name) {
             [innerSelf beginPreview];
         }];
     }];
-}
-
-- (NSString *)fileDirectory {
-    NSString *documentPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];;
-    return [documentPath stringByAppendingPathComponent:@"record"];
 }
 
 - (void)joinTapped:(id)sender {
@@ -1333,36 +1334,141 @@ static UIImage *SymbolImage(NSString *name) {
 #pragma mark - Virtual background
 
 - (void)backgroundTapped:(id)sender {
-    JitsiSDK *sdk = [JitsiSDK shared];
-    NSString *current = sdk.virtualBackgroundMode;
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"Virtual background"
-                         message:[NSString stringWithFormat:@"Current: %@", current]
-                  preferredStyle:UIAlertControllerStyleActionSheet];
+    
+    
+    [self printAllFilesInfoInDirectory:[self fileDirectory]];
+    
+    
+//    JitsiSDK *sdk = [JitsiSDK shared];
+//    NSString *current = sdk.virtualBackgroundMode;
+//    UIAlertController *sheet = [UIAlertController
+//        alertControllerWithTitle:@"Virtual background"
+//                         message:[NSString stringWithFormat:@"Current: %@", current]
+//                  preferredStyle:UIAlertControllerStyleActionSheet];
+//    __weak typeof(self) weakSelf = self;
+//    [sheet addAction:[UIAlertAction actionWithTitle:@"None"
+//                                             style:UIAlertActionStyleDefault
+//                                           handler:^(UIAlertAction *action) {
+//        [weakSelf applyVirtualBackgroundMode:@"none"];
+//    }]];
+//    [sheet addAction:[UIAlertAction actionWithTitle:@"Blur"
+//                                             style:UIAlertActionStyleDefault
+//                                           handler:^(UIAlertAction *action) {
+//        [weakSelf applyVirtualBackgroundMode:@"blur"];
+//    }]];
+//    [sheet addAction:[UIAlertAction actionWithTitle:@"Choose image…"
+//                                             style:UIAlertActionStyleDefault
+//                                           handler:^(UIAlertAction *action) {
+//        [weakSelf pickBackgroundImage];
+//    }]];
+//    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+//    // iPad and the phone in landscape need an anchor; without it UIKit throws.
+//    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
+//    if (popover && [sender isKindOfClass:[UIView class]]) {
+//        popover.sourceView = sender;
+//        popover.sourceRect = [sender bounds];
+//    }
+//    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)observeDirectoryChange {
+    NSString *filePath = [self fileDirectory];
+    NSURL *url = [NSURL fileURLWithPath:filePath isDirectory:YES];
+    NSFileManager *fdm = [NSFileManager defaultManager];
+    int fd = open(url.fileSystemRepresentation, O_EVTONLY);
+    if (fd < 0) return;
+    dispatch_queue_t queue = dispatch_queue_create("screenshare.state", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_ATTRIB | DISPATCH_VNODE_LINK, queue);
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"None"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        [weakSelf applyVirtualBackgroundMode:@"none"];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Blur"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        [weakSelf applyVirtualBackgroundMode:@"blur"];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Choose image…"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        [weakSelf pickBackgroundImage];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    // iPad and the phone in landscape need an anchor; without it UIKit throws.
-    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
-    if (popover && [sender isKindOfClass:[UIView class]]) {
-        popover.sourceView = sender;
-        popover.sourceRect = [sender bounds];
+    dispatch_source_set_event_handler(src, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        unsigned long eventType = dispatch_source_get_data(src);
+        if (eventType & DISPATCH_VNODE_DELETE || eventType & DISPATCH_VNODE_RENAME) {
+            dispatch_source_cancel(src);
+        } else if (eventType & DISPATCH_VNODE_WRITE) {
+            NSLog(@"✅ 目录内容发生变化（写入/新增/删除文件）");
+            [strongSelf printAllFilesInfoInDirectory:filePath];
+        }
+    });
+    dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+    dispatch_resume(src);
+}
+
+- (void)printAllFilesInfoInDirectory:(NSString *)directoryPath {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    
+    // 检查路径是否存在
+    BOOL isDirectory = NO;
+    BOOL exists = [fileManager fileExistsAtPath:directoryPath isDirectory:&isDirectory];
+    if (!exists || !isDirectory) {
+        NSLog(@"❌ 路径不存在或不是一个目录: %@", directoryPath);
+        return;
     }
-    [self presentViewController:sheet animated:YES completion:nil];
+    
+    // 递归获取目录下所有文件和子目录的绝对路径
+    NSArray<NSString *> *subPaths = [fileManager subpathsOfDirectoryAtPath:directoryPath error:nil];
+    
+    if (subPaths.count == 0) {
+        NSLog(@"📂 目录为空: %@", directoryPath);
+        return;
+    }
+    
+    NSLog(@"\n========== 📂 开始扫描目录: %@ ==========", directoryPath.lastPathComponent);
+    
+    for (NSString *relativePath in subPaths) {
+        // 拼接出完整的绝对路径
+        NSString *fullPath = [directoryPath stringByAppendingPathComponent:relativePath];
+        
+        // 获取文件属性
+        NSError *error = nil;
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:fullPath error:&error];
+        
+        if (error) {
+            NSLog(@"⚠️ 无法读取属性 [%@]: %@", relativePath, error.localizedDescription);
+            continue;
+        }
+        
+        // 提取关键信息
+        BOOL isDir = [attributes[NSFileType] isEqualToString:NSFileTypeDirectory];
+        unsigned long long fileSize = [attributes[NSFileSize] unsignedLongLongValue];
+        NSDate *modifiedDate = attributes[NSFileModificationDate];
+        
+        // 格式化时间
+        NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+        formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+        NSString *dateStr = [formatter stringFromDate:modifiedDate];
+        
+        // 格式化文件大小
+        NSString *sizeStr = isDir ? @"<DIR>" : [self stringFromBytes:fileSize];
+        
+        // 打印信息
+        NSLog(@"[RECORD]%@ | 大小: %10@ | 修改时间: %@ | 路径: %@",
+              isDir ? @"📁" : @"📄",
+              sizeStr,
+              dateStr,
+              relativePath);
+    }
+    NSLog(@"========== ✅ 扫描结束，共 %lu 项 ==========\n", (unsigned long)subPaths.count);
+}
+
+/// 辅助方法：将字节数格式化为易读的字符串
+- (NSString *)stringFromBytes:(unsigned long long)bytes {
+    if (bytes < 1024) {
+        return [NSString stringWithFormat:@"%llu B", bytes];
+    } else if (bytes < 1024 * 1024) {
+        return [NSString stringWithFormat:@"%.2f KB", bytes / 1024.0];
+    } else if (bytes < 1024 * 1024 * 1024) {
+        return [NSString stringWithFormat:@"%.2f MB", bytes / (1024.0 * 1024.0)];
+    } else {
+        return [NSString stringWithFormat:@"%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0)];
+    }
+}
+
+- (NSString *)fileDirectory {
+    NSString *documentPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];;
+    return [documentPath stringByAppendingPathComponent:@"record"];
 }
 
 /// `none` / `blur`; the image path goes through the picker instead.
@@ -1492,12 +1598,12 @@ static UIImage *SymbolImage(NSString *name) {
         }];
     } else {
         [self appendLog:@"recording start requested"];
-        [sdk startLocalRecordingWithCompletion:^(NSError *error) {
+        [sdk startLocalRecordingWithCompletion:^(NSURL *url, NSError *error) {
             weakSelf.recordingTransitioning = NO;
             if (error) {
                 [weakSelf reportFailure:@"startLocalRecording" error:error];
             } else {
-                [weakSelf appendLog:@"recording started"];
+                [weakSelf appendLog:[NSString stringWithFormat:@"recording started: %@", url.lastPathComponent]];
             }
             [weakSelf refreshUI];
         }];
@@ -1527,15 +1633,23 @@ static UIImage *SymbolImage(NSString *name) {
         }];
     } else {
         [self appendLog:@"screen recording start requested"];
-        [sdk startScreenRecordingWithCompletion:^(NSError *error) {
+        NSString *dir = [self fileDirectory];
+        NSString *fileName = [self.roomField.text stringByAppendingFormat:@"%ld.mov",++_index];
+        NSString *filePath = [dir stringByAppendingPathComponent:fileName];
+    
+        
+        [sdk startScreenRecordingWithAppendingTo:[NSURL fileURLWithPath:filePath] completion:^(NSURL * _Nullable url, NSError * _Nullable error) {
             weakSelf.recordingTransitioning = NO;
             if (error) {
                 [weakSelf reportFailure:@"startScreenRecording" error:error];
             } else {
-                [weakSelf appendLog:@"screen recording started"];
+                [weakSelf appendLog:[NSString stringWithFormat:@"screen recording started: %@", url.lastPathComponent]];
             }
             [weakSelf refreshUI];
         }];
+//        [sdk startScreenRecordingWithCompletion:^(NSURL *url, NSError *error) {
+//            
+//        }];
     }
 }
 
@@ -1549,14 +1663,14 @@ static UIImage *SymbolImage(NSString *name) {
     [self appendLog:@"auto screen recording start requested"];
 
     __weak typeof(self) weakSelf = self;
-    [sdk startScreenRecordingWithCompletion:^(NSError *error) {
+    [sdk startScreenRecordingWithCompletion:^(NSURL *url, NSError *error) {
         weakSelf.recordingTransitioning = NO;
         if (error) {
             [weakSelf reportFailure:@"startScreenRecording" error:error];
             [weakSelf refreshUI];
             return;
         }
-        [weakSelf appendLog:@"auto screen recording started"];
+        [weakSelf appendLog:[NSString stringWithFormat:@"auto screen recording started: %@", url.lastPathComponent]];
         [weakSelf refreshUI];
         dispatch_after(
             dispatch_time(DISPATCH_TIME_NOW, (int64_t)(weakSelf.autoScreenSeconds * NSEC_PER_SEC)),

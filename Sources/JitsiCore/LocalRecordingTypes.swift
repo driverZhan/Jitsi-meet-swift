@@ -66,13 +66,25 @@ public struct LocalRecordingConfiguration: Sendable {
     /// index instead of a bare `mdat`. Default 2, which matches the `frameRate * 2` keyframe
     /// interval the writer already asks for, so no extra sync samples are forced. `0` restores
     /// the old single-`moov` `.mp4` behaviour (a crash leaves an unplayable file); a positive
-    /// value writes `.mov`, because fragmented MP4 is not reliable in `AVAssetWriter`. See
-    /// `RecordingFileNaming.fileExtension(forFragmentInterval:)`.
+    /// value writes `.mov`, because fragmented MP4 is not reliable in `AVAssetWriter`. A
+    /// fragmented recording is written under its final name while it runs, so a force-quit
+    /// leaves a file the system can open. See
+    /// `RecordingFileNaming.fileExtension(forFragmentInterval:)` and
+    /// `RecordingFileNaming.writingURL(_:fragmentInterval:)`.
     public let fragmentInterval: TimeInterval
     /// Free-space policy: when `start()` refuses and when the recorder stops itself. Defaults
     /// to `RecordingStorageLimits.standard` (200 MB / four minutes to start,
     /// 100 MB / 30 seconds to keep running).
     public let storageLimits: RecordingStorageLimits
+    /// Append the session to `outputURL` instead of overwriting it.
+    ///
+    /// `outputURL` is then used verbatim (no `.mov` / `.mp4` rewriting: the host named the
+    /// file) and, when that file already holds footage, the session is recorded next to it and
+    /// merged onto its end when it stops. The existing movie is never touched until the merge
+    /// succeeded, so a crash loses only the new footage. If the file is missing or empty the
+    /// recording writes it directly, exactly like a fresh recording. Default false: every
+    /// recording starts a new file, which is what the façade's timestamped names rely on.
+    public let appendsToExistingFile: Bool
 
     /// `quality` fills in `frameRate`, `videoBitrate` and `codec`; pass any of them to override
     /// that part of the preset (e.g. `.fidelity` timing with a lower bitrate for a long talk).
@@ -85,7 +97,8 @@ public struct LocalRecordingConfiguration: Sendable {
         codec: VideoCodec? = nil,
         audio: AudioRecordingOptions? = nil,
         fragmentInterval: TimeInterval = 2,
-        storageLimits: RecordingStorageLimits = .standard
+        storageLimits: RecordingStorageLimits = .standard,
+        appendsToExistingFile: Bool = false
     ) {
         self.outputURL = outputURL
         self.canvasSize = canvasSize
@@ -96,6 +109,7 @@ public struct LocalRecordingConfiguration: Sendable {
         self.audio = audio
         self.fragmentInterval = fragmentInterval
         self.storageLimits = storageLimits
+        self.appendsToExistingFile = appendsToExistingFile
     }
 }
 

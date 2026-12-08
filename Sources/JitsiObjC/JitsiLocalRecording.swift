@@ -19,6 +19,7 @@ final class JitsiLocalRecording {
     private let frameRate: Int?
     private let fragmentInterval: TimeInterval
     private let storageLimits: RecordingStorageLimits
+    private let appendsToExistingFile: Bool
     private let tiles: @MainActor () -> [RecordingTile]
     private var recorder: LocalVideoRecorder?
 
@@ -35,6 +36,7 @@ final class JitsiLocalRecording {
         frameRate: Int? = nil,
         fragmentInterval: TimeInterval = 2,
         storageLimits: RecordingStorageLimits = .standard,
+        appendsToExistingFile: Bool = false,
         tiles: @escaping @MainActor () -> [RecordingTile]
     ) {
         self.outputURL = outputURL
@@ -44,10 +46,21 @@ final class JitsiLocalRecording {
         self.frameRate = frameRate
         self.fragmentInterval = fragmentInterval
         self.storageLimits = storageLimits
+        self.appendsToExistingFile = appendsToExistingFile
         self.tiles = tiles
     }
 
     var isRecording: Bool { recorder != nil }
+
+    /// The file this recording is written to — the same URL `stop()` reports. Known before the
+    /// file is finished (a non-fragmented recording sits at `….mp4.part` until then). An
+    /// appending session reports the destination it was given: the new footage sits in that
+    /// file's `.part` until it stops and merges.
+    var fileURL: URL {
+        appendsToExistingFile
+            ? outputURL
+            : RecordingFileNaming.outputURL(outputURL, fragmentInterval: fragmentInterval)
+    }
 
     func start(audio: Bool) async throws {
         guard recorder == nil else { throw LocalRecordingError.alreadyRecording }
@@ -59,7 +72,8 @@ final class JitsiLocalRecording {
             videoBitrate: videoBitrate,
             audio: audio ? AudioRecordingOptions() : nil,
             fragmentInterval: fragmentInterval,
-            storageLimits: storageLimits
+            storageLimits: storageLimits,
+            appendsToExistingFile: appendsToExistingFile
         )
         // `LocalVideoRecorder` calls the provider on the main actor; bridging the isolation
         // here keeps `tiles` simple and lets it read live conference state.

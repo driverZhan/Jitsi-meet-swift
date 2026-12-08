@@ -63,8 +63,17 @@ public final class LocalVideoRecorder {
     /// Shared clock for the video pump and the audio mixer.
     private var startHostTime: UInt64 = 0
     private var lastVideoPTS: CMTime = .zero
+    /// Resolved by `start()`: where the writer writes and whether the session is merged onto an
+    /// existing movie when it stops.
+    private var output: RecordingSessionOutput?
 
     public private(set) var state: LocalRecordingState = .idle
+
+    /// The file this recording is written to — the same URL `stop()` reports. Known from
+    /// `start()` on, so a host can name the pending file before it is finished (a
+    /// non-fragmented recording sits at `….mp4.part` until then, and an appending session's new
+    /// footage sits in the destination's `.part` until the merge).
+    public var fileURL: URL { outputURL }
 
     /// Fires once when the recorder stops itself — the disk is nearly full or the writer
     /// already failed — instead of waiting for an append to keep failing. `url` is non-nil
@@ -79,12 +88,16 @@ public final class LocalVideoRecorder {
     private var lastStorageCheck = Date.distantPast
 
     /// The file the recorder writes. The container decides the extension, so an `.mp4` name
-    /// passed in becomes `.mov` while fragmented writing is on; `stop()` returns this URL.
+    /// passed in becomes `.mov` while fragmented writing is on; `stop()` returns this URL. An
+    /// appending session keeps `configuration.outputURL` verbatim — that is the file the host
+    /// named and the one its earlier footage lives in.
     private var outputURL: URL {
-        RecordingFileNaming.outputURL(
-            configuration.outputURL,
-            fragmentInterval: configuration.fragmentInterval
-        )
+        configuration.appendsToExistingFile
+            ? configuration.outputURL
+            : RecordingFileNaming.outputURL(
+                configuration.outputURL,
+                fragmentInterval: configuration.fragmentInterval
+            )
     }
 
     public init(
@@ -121,18 +134,24 @@ public final class LocalVideoRecorder {
             at: outputURL,
             limits: configuration.storageLimits
         )
-        Self.removeOutputFiles(for: outputURL)
+        // Resolved before the writer exists: an appending session with existing footage must
+        // not touch the host's movie, so it records beside it and merges on stop.
+        let output = RecordingSessionOutput.resolve(
+            outputURL: configuration.outputURL,
+            fragmentInterval: configuration.fragmentInterval,
+            appending: configuration.appendsToExistingFile
+        )
+        output.removeWrittenFiles()
         appendedVideoFrames = 0
         interruptionOutcome = nil
         lastStorageCheck = .distantPast
 
         let startHostTime = HostClock.now
         // Fragmented output only works reliably in a QuickTime container; see
-        // `RecordingFileNaming.fileExtension(forFragmentInterval:)`.
-        let writer = try AVAssetWriter(
-            url: RecordingFileNaming.partialURL(for: outputURL),
-            fileType: configuration.fragmentInterval > 0 ? .mov : .mp4
-        )
+        // `RecordingFileNaming.fileExtension(forFragmentInterval:)`. Fragmented writing goes
+        // straight to the final `.mov` (see `RecordingFileNaming.writingURL`), so a killed
+        // process leaves a file the system can open.
+        let writer = try AVAssetWriter(url: output.working, fileType: output.fileType)
         if configuration.fragmentInterval > 0 {
             // Fragment writing keeps a readable index on disk while recording; see
             // `LocalRecordingConfiguration.fragmentInterval`.
@@ -189,6 +208,7 @@ public final class LocalVideoRecorder {
         self.upstream = engine
         self.startHostTime = startHostTime
         self.lastVideoPTS = .zero
+        self.output = output
         frameLock.withLock { latestFrames.removeAll() }
         state = .recording
 
@@ -244,13 +264,15 @@ public final class LocalVideoRecorder {
         if activeWriter?.status == .failed {
             let message = activeWriter?.error?.localizedDescription ?? "unknown writer failure"
             reset()
-            // The `.part` stays behind on purpose: it is what a recovery tool needs.
+            // The file stays behind on purpose: a fragmented movie is playable up to its last
+            // flushed fragment, and a `.part` is what a recovery tool needs.
             throw LocalRecordingError.writerFailed(message)
         }
-        // Publish the final name only after the index is on disk, so a finished file in the
-        // directory always means "complete".
+        // The fragmented movie already lives under its final name; the single-`moov` one is
+        // renamed only now, when its index is on disk. An appending session concatenates its
+        // segment onto the host's movie here.
         do {
-            try promotePartialFile()
+            try await finalizeWrittenFile()
         } catch {
             reset()
             throw error
@@ -259,7 +281,8 @@ public final class LocalVideoRecorder {
         return outputURL
     }
 
-    /// Aborts without producing a usable file.
+    /// Aborts without producing a usable file. An appending session deletes only its own
+    /// segment: the destination holds footage recorded before this session started.
     public func cancel() {
         guard state == .recording || interruptionTask != nil else { return }
         interruptionTask?.cancel()
@@ -274,8 +297,8 @@ public final class LocalVideoRecorder {
         detachAudioTap()
         audioWriter?.cancel()
         writer?.cancelWriting()
+        removeOwnFiles()
         reset()
-        Self.removeOutputFiles(for: outputURL)
     }
 
     /// The configured directory may be brand new (per-meeting folder); failing here must be a
@@ -291,26 +314,52 @@ public final class LocalVideoRecorder {
         }
     }
 
-    private static func removeOutputFiles(for outputURL: URL) {
-        let manager = FileManager.default
-        try? manager.removeItem(at: outputURL)
-        try? manager.removeItem(at: RecordingFileNaming.partialURL(for: outputURL))
+    private func removeOwnFiles() {
+        if let output {
+            output.removeWrittenFiles()
+        } else {
+            let manager = FileManager.default
+            try? manager.removeItem(at: outputURL)
+            try? manager.removeItem(at: RecordingFileNaming.partialURL(for: outputURL))
+        }
     }
 
-    /// Renames `x.mov.part` / `x.mp4.part` to its final name, so every finished file in the
-    /// directory is a movie that was closed properly.
-    private func promotePartialFile() throws {
+    /// Publishes the movie under its final name. A fragmented recording was already written
+    /// there — its index is on disk, so there is nothing to rename; only the single-`moov`
+    /// container is renamed from `x.mp4.part`, which keeps every finished file in the
+    /// directory a movie that was closed properly. An appending session replaces the
+    /// destination with destination + segment and drops the segment.
+    private func finalizeWrittenFile() async throws {
         let manager = FileManager.default
-        let partial = RecordingFileNaming.partialURL(for: outputURL)
-        guard manager.fileExists(atPath: partial.path) else {
-            throw LocalRecordingError.writerFailed("no file was written")
+        if let output, output.merging {
+            guard manager.fileExists(atPath: output.working.path) else {
+                throw LocalRecordingError.writerFailed("no file was written")
+            }
+            try await RecordingFileAppender.merge(
+                existing: output.destination,
+                segment: output.working,
+                into: output.destination
+            )
+            try? manager.removeItem(at: output.working)
+            return
         }
-        try? manager.removeItem(at: outputURL)
-        do {
-            try manager.moveItem(at: partial, to: outputURL)
-        } catch {
-            throw LocalRecordingError.writerFailed(
-                "cannot finalize the recording: \(error.localizedDescription)")
+        let final = outputURL
+        guard configuration.fragmentInterval > 0 else {
+            let partial = RecordingFileNaming.partialURL(for: final)
+            guard manager.fileExists(atPath: partial.path) else {
+                throw LocalRecordingError.writerFailed("no file was written")
+            }
+            try? manager.removeItem(at: final)
+            do {
+                try manager.moveItem(at: partial, to: final)
+            } catch {
+                throw LocalRecordingError.writerFailed(
+                    "cannot finalize the recording: \(error.localizedDescription)")
+            }
+            return
+        }
+        guard manager.fileExists(atPath: final.path) else {
+            throw LocalRecordingError.writerFailed("no file was written")
         }
     }
 
@@ -319,6 +368,7 @@ public final class LocalVideoRecorder {
         videoInput = nil
         adaptor = nil
         audioWriter = nil
+        output = nil
         startHostTime = 0
         lastVideoPTS = .zero
         appendedVideoFrames = 0
@@ -440,7 +490,7 @@ public final class LocalVideoRecorder {
                 activeWriter.error?.localizedDescription ?? "the writer failed")
         } else if stillWanted, appendedVideoFrames > 0 {
             do {
-                try promotePartialFile()
+                try await finalizeWrittenFile()
                 finalURL = outputURL
             } catch {
                 failure = .writerFailed(error.localizedDescription)

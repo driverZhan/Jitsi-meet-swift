@@ -268,8 +268,92 @@ final class RecordingStorageTests: XCTestCase {
     }
 }
 
-/// Naming rules the ObjC façade and the recorders share: meeting id first, `.part` until the
-/// movie is finished.
+/// Where an appending session writes: the host's URL is kept verbatim, and a file that already
+/// holds footage is not handed to `AVAssetWriter` at all — the session records into a sidecar
+/// segment next to it.
+final class RecordingSessionOutputTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("append-plan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func testAppendingKeepsTheHostURLAndWritesBesideExistingFootage() throws {
+        let destination = directory.appendingPathComponent("meeting.mov")
+        try Data([1, 2, 3]).write(to: destination)
+
+        let output = RecordingSessionOutput.resolve(
+            outputURL: destination,
+            fragmentInterval: 2,
+            appending: true
+        )
+
+        XCTAssertEqual(output.destination, destination, "the host named the file; no rewriting")
+        XCTAssertEqual(output.working, RecordingFileNaming.partialURL(for: destination))
+        XCTAssertTrue(output.merging, "new footage goes to a sidecar, not into the host's movie")
+        XCTAssertEqual(output.fileType, .mov)
+    }
+
+    func testEmptyDestinationIsOverwrittenInsteadOfAppendedTo() throws {
+        let destination = directory.appendingPathComponent("meeting.mov")
+        FileManager.default.createFile(atPath: destination.path, contents: Data())
+
+        let output = RecordingSessionOutput.resolve(
+            outputURL: destination,
+            fragmentInterval: 2,
+            appending: true
+        )
+
+        XCTAssertEqual(output.destination, destination)
+        XCTAssertEqual(output.working, destination, "an empty file is written directly")
+        XCTAssertFalse(output.merging)
+    }
+
+    /// The historical contract still holds when the session does not append: the container
+    /// follows the fragment setting, so an `.mp4` name becomes `.mov`.
+    func testOverwritingStillCoercesTheExtension() {
+        let destination = directory.appendingPathComponent("meeting.mp4")
+
+        let output = RecordingSessionOutput.resolve(
+            outputURL: destination,
+            fragmentInterval: 2,
+            appending: false
+        )
+
+        XCTAssertEqual(output.destination.pathExtension, "mov")
+        XCTAssertFalse(output.merging)
+        XCTAssertEqual(output.working, output.destination)
+    }
+
+    /// Cancelling an appending session must never delete the footage that was already in the
+    /// destination: only the sidecar segment belongs to the session.
+    func testCancelDeletesTheSegmentButKeepsTheDestination() throws {
+        let destination = directory.appendingPathComponent("meeting.mov")
+        try Data([1, 2, 3]).write(to: destination)
+
+        let output = RecordingSessionOutput.resolve(
+            outputURL: destination,
+            fragmentInterval: 2,
+            appending: true
+        )
+        try Data([9]).write(to: output.working)
+
+        output.removeWrittenFiles()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertEqual(try Data(contentsOf: destination), Data([1, 2, 3]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.working.path))
+    }
+}
+
+/// Naming rules the ObjC façade and the recorders share: meeting id first, `.part` only while
+/// the unplayable single-`moov` container is being written.
 final class RecordingFileNamingTests: XCTestCase {    private var directory: URL!
 
     override func setUpWithError() throws {
@@ -330,6 +414,22 @@ final class RecordingFileNamingTests: XCTestCase {    private var directory: URL
             fileExtension: "mov"
         ).resolved().final
         XCTAssertEqual(mov.pathExtension, "mov")
+    }
+
+    /// The writer must not hide a fragmented movie behind `.part`: `AVFoundation` refuses to
+    /// open that extension (`-11828 Cannot Open`), so a force-quit would leave a file no player
+    /// can open. Only the single-`moov` container needs the suffix.
+    func testWritingURLKeepsThePartSuffixOnlyForTheLegacyContainer() {
+        let final = URL(fileURLWithPath: "/tmp/a.mov")
+        XCTAssertEqual(
+            RecordingFileNaming.writingURL(final, fragmentInterval: 2),
+            final,
+            "a fragmented movie is playable on its own, under its final name"
+        )
+        XCTAssertEqual(
+            RecordingFileNaming.writingURL(final, fragmentInterval: 0).lastPathComponent,
+            "a.mov.part"
+        )
     }
 
     func testLongMeetingIDIsCapped() {
@@ -515,7 +615,7 @@ final class LocalRecordingAudioTests: XCTestCase {
         XCTAssertFalse(
             FileManager.default.fileExists(
                 atPath: RecordingFileNaming.partialURL(for: output).path),
-            "the .part file must be renamed, not left behind"
+            "a fragmented recording is written under its final name, never as .part"
         )
         let asset = AVURLAsset(url: output)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -531,9 +631,10 @@ final class LocalRecordingAudioTests: XCTestCase {
     }
 
     /// The point of fragmented writing: the index is on disk *while* recording, so a process
-    /// kill leaves a playable file instead of a bare `mdat`. Reads the `.part` file the writer
-    /// is producing and looks for the `moof` box.
-    func testFragmentIndexIsOnDiskBeforeStop() async throws {
+    /// kill leaves a playable file instead of a bare `mdat`. That file must already carry its
+    /// final `.mov` name — a `.part` cannot be opened by `AVFoundation` at all (`-11828`), so a
+    /// force-quit used to look like the recording never existed.
+    func testFragmentedRecordingIsPlayableOnDiskBeforeStop() async throws {
         let engine = StubEngine()
         retainedEngine = engine
         JitsiMeet.shared.attach(engine)
@@ -562,14 +663,14 @@ final class LocalRecordingAudioTests: XCTestCase {
         )
 
         try await recorder.start()
-        let partial = RecordingFileNaming.partialURL(for: url)
+        let final = RecordingFileNaming.outputURL(url, fragmentInterval: 1)
         // The first fragment lands about one interval behind the encoder, so poll instead of
         // guessing a duration.
         var fragmented = false
         var bytes = 0
         for _ in 0..<30 {
             try await Task.sleep(nanoseconds: 200_000_000)
-            let data = (try? Data(contentsOf: partial)) ?? Data()
+            let data = (try? Data(contentsOf: final)) ?? Data()
             bytes = data.count
             if data.range(of: Data("moof".utf8)) != nil {
                 fragmented = true
@@ -578,8 +679,9 @@ final class LocalRecordingAudioTests: XCTestCase {
         }
 
         XCTAssertFalse(
-            FileManager.default.fileExists(atPath: url.path),
-            "the final .mp4 must not exist until stop finishes the movie"
+            FileManager.default.fileExists(
+                atPath: RecordingFileNaming.partialURL(for: final).path),
+            "a fragmented movie must not be hidden behind a .part suffix"
         )
         XCTAssertGreaterThan(
             bytes, 0,
@@ -589,10 +691,22 @@ final class LocalRecordingAudioTests: XCTestCase {
             "a fragmented movie keeps its index on disk while recording (bytes=\(bytes), frames=\(recorder.appendedVideoFrames))"
         )
 
+        // The reported bug: after a force-quit the directory had no openable file. Reading the
+        // in-progress file is the guard — `AVURLAsset` must accept it as a movie with a track.
+        let asset = AVURLAsset(url: final)
+        let playable = try await asset.load(.isPlayable)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        XCTAssertTrue(playable, "the file must be playable before stop()")
+        XCTAssertEqual(videoTracks.count, 1, "the file must expose its video track while recording")
+
         _ = try await recorder.stop()
         XCTAssertFalse(
-            FileManager.default.fileExists(atPath: partial.path),
-            ".part is renamed to .mp4 once the movie is finished"
+            FileManager.default.fileExists(atPath: RecordingFileNaming.partialURL(for: final).path),
+            "nothing is renamed: the fragmented movie already has its final name"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: final.path),
+            "stop must keep the finished file under its final name"
         )
     }
 
@@ -644,7 +758,7 @@ final class LocalRecordingAudioTests: XCTestCase {
         XCTAssertFalse(
             FileManager.default.fileExists(
                 atPath: RecordingFileNaming.partialURL(for: saved).path),
-            "the .part file must be renamed, not left behind"
+            "a fragmented recording is written under its final name, never as .part"
         )
 
         let asset = AVURLAsset(url: saved)
@@ -654,6 +768,84 @@ final class LocalRecordingAudioTests: XCTestCase {
         // A host calling stop() afterwards gets the same outcome instead of finalizing twice.
         let again = try await recorder.stop()
         XCTAssertEqual(again, saved)
+    }
+
+    /// Appending across sessions: the second session records into a sidecar while the first
+    /// movie keeps its bytes, then the two are concatenated on stop. Both sessions report the
+    /// URL the host named.
+    func testSecondSessionAppendsToTheSameMovie() async throws {
+        let engine = StubEngine()
+        retainedEngine = engine
+        JitsiMeet.shared.attach(engine)
+
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recording-append-\(UUID().uuidString).mov")
+        defer {
+            for candidate in [destination, RecordingFileNaming.partialURL(for: destination)] {
+                try? FileManager.default.removeItem(at: candidate)
+            }
+        }
+
+        func makeRecorder(appending: Bool) -> LocalVideoRecorder {
+            LocalVideoRecorder(
+                configuration: LocalRecordingConfiguration(
+                    outputURL: destination,
+                    canvasSize: CGSize(width: 160, height: 120),
+                    frameRate: 24,
+                    videoBitrate: 300_000,
+                    fragmentInterval: 1,
+                    appendsToExistingFile: appending
+                ),
+                layoutProvider: {
+                    [RecordingTile(trackID: "local", frame: CGRect(x: 0, y: 0, width: 1, height: 1))]
+                }
+            )
+        }
+
+        let firstRecorder = makeRecorder(appending: false)
+        try await firstRecorder.start()
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let firstURL = try await firstRecorder.stop()
+        XCTAssertEqual(firstURL, destination, "a fresh session writes the file the host named")
+        let firstDuration = try await AVURLAsset(url: firstURL).load(.duration)
+        let firstBytes = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: firstURL.path)[.size] as? NSNumber
+        ).int64Value
+        XCTAssertGreaterThan(firstBytes, 0)
+
+        let secondRecorder = makeRecorder(appending: true)
+        XCTAssertEqual(secondRecorder.fileURL, destination, "the pending file is the host's URL")
+        try await secondRecorder.start()
+        let duringBytes = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber
+        ).int64Value
+        XCTAssertEqual(
+            duringBytes, firstBytes,
+            "the earlier footage must not be touched while the new session records")
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: RecordingFileNaming.partialURL(for: destination).path),
+            "new footage goes to a sidecar segment")
+
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let secondURL = try await secondRecorder.stop()
+        XCTAssertEqual(secondURL, destination)
+
+        let asset = AVURLAsset(url: destination)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let duration = try await asset.load(.duration)
+        XCTAssertEqual(videoTracks.count, 1, "the merge keeps one video track, not one per session")
+        XCTAssertGreaterThan(
+            duration.seconds, firstDuration.seconds + 0.5,
+            "the movie grew by the second session (first \(firstDuration.seconds) s, merged \(duration.seconds) s)")
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: RecordingFileNaming.partialURL(for: destination).path),
+            "the segment is removed once it is merged")
+        let mergedBytes = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber
+        ).int64Value
+        XCTAssertGreaterThan(mergedBytes, firstBytes)
     }
 }
 

@@ -545,9 +545,11 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// only at <code>finishWriting</code>); <code>0</code> restores the old single-<code>moov</code> behaviour, whose crashed
 /// files are unplayable. Keep it at or above the keyframe interval (2 s at 24 fps) so no
 /// extra sync samples are forced.
-/// Fragmented files are written as <code>.mov</code>: <code>AVAssetWriter</code>’s fragmented MP4 fails at random
-/// under realtime load. <code>0</code> writes the legacy <code>.mp4</code>. Change it before <code>start…Recording</code>;
-/// an in-flight recording keeps the container it started with.
+/// Fragmented files are written as <code>.mov</code> <em>under their final name from the start</em>, so a
+/// force-quit leaves a file the system can open (iOS refuses to open a <code>.part</code> extension).
+/// <code>AVAssetWriter</code>’s fragmented MP4 fails at random under realtime load, so <code>0</code> writes the
+/// legacy <code>.mp4</code>, which is hidden behind <code>.part</code> until <code>finishWriting</code>. Change it before
+/// <code>start…Recording</code>; an in-flight recording keeps the container it started with.
 @property (nonatomic) NSTimeInterval recordingFragmentInterval;
 /// Free-space policy used by <code>start…Recording</code>; see <code>JitsiRecordingStorageLimits</code>. Defaults
 /// to 200 MB / four minutes to start and 100 MB / 30 seconds to keep running, and is read
@@ -828,10 +830,28 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// <code>.balanced</code>: H.264 High 3.5 Mbps @15 fps), with <code>recordingVideoBitrate</code> /
 /// <code>recordingFrameRate</code> as per-field overrides.
 /// The finished URL arrives at <code>JitsiSDKDelegate.jitsiDidFinishLocalRecording:error:</code> and
-/// at the stop completion. Both fire only after <code>finishWriting</code> completed and the file was
-/// renamed from <code>.part</code> to its final name; starting a recording never calls back. Leaving the
-/// call cancels the recording and deletes the file.
-- (void)startLocalRecordingWithCompletion:(void (^ _Nonnull)(NSError * _Nullable))completion;
+/// at the stop completion. Both fire only after <code>finishWriting</code> completed. The start
+/// completion reports the file name up front (<code>fileURL.lastPathComponent</code>, resolved to the
+/// <code>.mov</code> / <code>.mp4</code> the writer actually uses) — the same URL the stop reports. The file
+/// already carries that final name while it is being recorded, so a force-quit leaves a
+/// playable movie in <code>recordingDirectory</code> (up to the last flushed fragment); a
+/// non-fragmented recording waits at <code>….mp4.part</code> until it is finished. Leaving the call
+/// cancels the recording and deletes the file.
+- (void)startLocalRecordingWithCompletion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
+/// Records the conference board into <code>fileURL</code> — the movie the host names — and appends to
+/// it when it already holds footage.
+/// A non-nil <code>fileURL</code> is used verbatim: no timestamped name in <code>recordingDirectory</code>, no
+/// <code>.mov</code> / <code>.mp4</code> rewriting. A missing or empty file is an ordinary recording into that
+/// path. When the file already has content the session is recorded into a sidecar
+/// <code><fileURL>.part</code> and concatenated onto the existing movie at stop, so one file grows
+/// across sessions instead of overwriting. The earlier footage is untouched until that merge
+/// succeeds — a crash leaves it intact and the new footage in the <code>.part</code>
+/// (<code>recoverableRecordingFiles</code>).
+/// A nil <code>fileURL</code> is the same as <code>startLocalRecording(completion:)</code>: the name is generated
+/// in <code>recordingDirectory</code> (<code><meetingID>-recording-<yyyyMMdd-HHmmss></code> with the extension the
+/// fragment setting implies, <code>.mov</code> unless <code>recordingFragmentInterval</code> is 0) and nothing is
+/// appended to. Audio, quality, free-space policy and callbacks are identical either way.
+- (void)startLocalRecordingWithAppendingTo:(NSURL * _Nullable)fileURL completion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
 /// Finishes the file and reports its URL. <code>fileURL</code> is nil when the writer failed.
 - (void)stopLocalRecordingWithCompletion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
 /// Whether a ReplayKit screen recording is running.
@@ -845,18 +865,32 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) JitsiSDK * _
 /// <code>recordingVideoBitrate</code> / <code>recordingFrameRate</code> override single fields of the preset.
 /// The file is named <code><meetingID>-screen-<yyyyMMdd-HHmmss>.mov</code> (<code>.mp4</code> when
 /// <code>recordingFragmentInterval</code> is 0) and lands in <code>recordingDirectory</code> (default
-/// <code>Library/Caches</code>). Only <code>stopScreenRecording</code> finishes the file and reports it: <code>start</code>
-/// never calls <code>jitsiDidFinishLocalRecording:error:</code>, and leaving the call cancels the
-/// recording without a callback. The stop completion and the delegate both fire after the
-/// movie is finished and renamed from <code>.part</code> to its final name.
-- (void)startScreenRecordingWithCompletion:(void (^ _Nonnull)(NSError * _Nullable))completion;
+/// <code>Library/Caches</code>). The start completion reports that file up front
+/// (<code>fileURL.lastPathComponent</code>) and only then does the capture run; <code>stopScreenRecording</code>
+/// finishes it and reports the same URL at its completion and at
+/// <code>jitsiDidFinishLocalRecording:error:</code>. Leaving the call cancels the recording without a
+/// callback. A fragmented movie already lives under its final name while recording; a
+/// non-fragmented one waits at <code>….mp4.part</code> until it is finished.
+- (void)startScreenRecordingWithCompletion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
+/// Records the screen into <code>fileURL</code> — the movie the host names — and appends to it when it
+/// already holds footage.
+/// A non-nil <code>fileURL</code> is used verbatim (no timestamped name in <code>recordingDirectory</code>, no
+/// <code>.mov</code> / <code>.mp4</code> rewriting). A missing or empty file is an ordinary recording into that
+/// path; a file that already has content is appended to: the session records into a sidecar
+/// <code><fileURL>.part</code> and merges onto the existing movie at stop, leaving the earlier footage
+/// untouched until the merge succeeds.
+/// A nil <code>fileURL</code> is the same as <code>startScreenRecording(completion:)</code>: the name is generated
+/// in <code>recordingDirectory</code> (<code><meetingID>-screen-<yyyyMMdd-HHmmss></code> with the extension the
+/// fragment setting implies, <code>.mov</code> unless <code>recordingFragmentInterval</code> is 0) and nothing is
+/// appended to. Everything else is identical either way.
+- (void)startScreenRecordingWithAppendingTo:(NSURL * _Nullable)fileURL completion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
 /// Finishes the screen recording and reports its URL.
 - (void)stopScreenRecordingWithCompletion:(void (^ _Nonnull)(NSURL * _Nullable, NSError * _Nullable))completion;
-/// <code>.part</code> files an interrupted recording left behind (crash, force-quit, OOM kill), in
-/// <code>recordingDirectory</code>, newest first. They are never produced by a normal stop: a
-/// finished file is renamed away from <code>.part</code>, so anything still <code>.part</code> did not complete and is a
-/// recovery candidate. Nothing is deleted automatically — hand them to the user or a
-/// recovery tool.
+/// <code>.part</code> files an interrupted <em>non-fragmented</em> recording left behind (crash,
+/// force-quit, OOM kill), in <code>recordingDirectory</code>, newest first. Fragmented recordings are
+/// written under their final <code>.mov</code> name and stay playable up to their last fragment, so
+/// they never show up here. A <code>.part</code> never comes from a normal stop, and nothing is
+/// deleted automatically — hand them to the user or a recovery tool.
 @property (nonatomic, readonly, copy) NSArray<NSURL *> * _Nonnull recoverableRecordingFiles;
 /// Publishes a presence property. The value must be a JSON string, number, boolean or
 /// array of strings; anything else is rejected by the JS boundary.
@@ -1017,9 +1051,10 @@ SWIFT_PROTOCOL_NAMED("JitsiSDKDelegate")
 /// A local recording finished. <code>fileURL</code> is nil when it failed; the stop completion
 /// receives the same result.
 /// Fires once, from <code>stopLocalRecording</code> / <code>stopScreenRecording</code>, after <code>finishWriting</code>
-/// returned and the file was renamed from <code>.part</code> to its final name — never on start, and
-/// not when leaving the call cancels the recording (that path deletes the file, and any
-/// <code>.part</code> left by a crash shows up in <code>JitsiSDK.recoverableRecordingFiles</code> instead).
+/// returned — never on start, and not when leaving the call cancels the recording (that
+/// path deletes the file; a fragmented movie killed by the system stays in
+/// <code>recordingDirectory</code> and is playable up to its last fragment, while a <code>.part</code> from a
+/// crashed non-fragmented recording shows up in <code>JitsiSDK.recoverableRecordingFiles</code>).
 /// Also fires when the recorder stops itself because free space ran out or the writer
 /// failed. In that case <code>fileURL</code> and <code>error</code> may both be non-nil: the recorder closes the
 /// movie it has (so the file is playable) and reports why it stopped early. Treat the pair

@@ -199,8 +199,15 @@
           return value;
         }
         // An Error JSON-stringifies to '{}', which throws away the only thing worth logging.
+        // JavaScriptCore's `stack` is frames only — the message lives on its own — so keep
+        // both, or a TypeError turns into an unreadable list of positions.
         if (value instanceof Error) {
-          return String(value.stack || value.message || value);
+          const text = String(value);
+          const stack = value.stack ? String(value.stack) : '';
+          if (!stack) {
+            return text;
+          }
+          return stack.indexOf(text) === 0 ? stack : text + '\n' + stack;
         }
         try {
           return JSON.stringify(value);
