@@ -312,6 +312,80 @@ if surfaceGaps.isEmpty {
     print("FAIL the facade calls lib members that do not exist: \(surfaceGaps)")
 }
 
+// The bundle is a vendored minified artifact, so the one patch applied on top of it has to be
+// defended here: Scripts/build-js-bundle.sh inserts the receive-resolution guard after webpack,
+// and a refreshed bundle that lost it would only show up as a TypeError every 10 seconds in
+// production. The runtime check below then proves the guard still behaves.
+let bundleURL = jsFolder.appendingPathComponent("99-lib-jitsi-meet.bundle.js")
+if let bundleText = try? String(contentsOf: bundleURL, encoding: .utf8) {
+    let guardText = "if(i<0||i+1>=Ma.length)return;"
+    let unguarded = "const i=Ma.findIndex(e=>e.height<=t);180!==Ma[i].height"
+    if bundleText.contains(guardText) && !bundleText.contains(unguarded) {
+        print("ok   the bundle guards the receive-resolution lowering")
+    } else {
+        failures.append("receive-resolution guard missing from the bundle")
+        print("FAIL the bundle indexes past the quality level table again — rerun Scripts/build-js-bundle.sh")
+    }
+} else {
+    failures.append("could not read \(bundleURL.path)")
+    print("FAIL could not read \(bundleURL.path)")
+}
+
+// Only { lastN } is signalled by the native client, so maxHeight stays 0 and the lowering step
+// has to be a no-op instead of a TypeError. A per-source constraint must still lower one level:
+// the guard removes the out-of-range read, not the upstream behaviour.
+let loweringGaps = (context.evaluateScript("""
+(function () {
+  'use strict';
+  const L = globalThis.JitsiMeetJS;
+  if (!L) { return ['JitsiMeetJS global missing: run Scripts/build-js-bundle.sh']; }
+  const connection = new L.JitsiConnection('app', 'key', {
+    serviceUrl: 'wss://meet.jitsi/xmpp-websocket', hosts: { domain: 'meet.jitsi', muc: 'muc.meet.jitsi' }
+  });
+  const conference = connection.initJitsiConference('shim-check', {});
+  const controller = conference.qualityController;
+  if (!controller || typeof controller._maybeLowerReceiveResolution !== 'function') {
+    return ['conference.qualityController._maybeLowerReceiveResolution is missing'];
+  }
+  const receiver = controller.receiveVideoController;
+  if (!receiver || typeof receiver.setPreferredReceiveMaxFrameHeight !== 'function') {
+    return ['receiveVideoController.setPreferredReceiveMaxFrameHeight is missing'];
+  }
+  const problems = [];
+  const lowered = [];
+  receiver.setPreferredReceiveMaxFrameHeight = function (height) { lowered.push(height); };
+  const constraints = receiver.getCurrentReceiverConstraints().constraints;
+  if (constraints && Object.keys(constraints).length) {
+    problems.push('expected no per-source constraints on a fresh conference, got ' + JSON.stringify(constraints));
+  }
+  try {
+    controller._maybeLowerReceiveResolution();
+  } catch (error) {
+    problems.push('lowering without per-source constraints throws: ' + error);
+  }
+  if (lowered.length) {
+    problems.push('lowering without per-source constraints asked for ' + lowered.join(','));
+  }
+  receiver.getCurrentReceiverConstraints().constraints = { 'shim-check-v0': { maxHeight: 2160 } };
+  try {
+    controller._maybeLowerReceiveResolution();
+  } catch (error) {
+    problems.push('lowering with per-source constraints throws: ' + error);
+  }
+  if (lowered.join(',') !== '1080') {
+    problems.push('lowering a 2160 source asked for ' + (lowered.join(',') || 'nothing') + ', expected 1080');
+  }
+  delete receiver.setPreferredReceiveMaxFrameHeight;
+  return problems;
+})()
+""")?.toArray() ?? []) as? [String] ?? []
+if loweringGaps.isEmpty {
+    print("ok   receive-resolution lowering skips an empty constraint set and still lowers a real one")
+} else {
+    failures.append("receive-resolution lowering: \(loweringGaps)")
+    print("FAIL receive-resolution lowering: \(loweringGaps)")
+}
+
 // And the event enum names: `on('NAME')` in the facade must exist in the lib's enums, or the
 // listener is silently skipped by the facade's own guard.
 let enumList = (context.evaluateScript("""

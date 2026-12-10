@@ -723,6 +723,15 @@ SPM 的 `.copy("Resources/js")` 整目录搬进 `JitsiMeetSDK_JitsiJSRuntime.bun
 webpack 同时产出 `dist/umd/lib-jitsi-meet.e2ee-worker.js`（18 KB）。E2EE 阶段才需要它，现在**没有**安装进
 资源目录，脚本会提示它的存在。
 
+产物上只有**一处**本地补丁，由 `Scripts/build-js-bundle.sh` 在 `cp` 之后自动打上，不要手工改：
+`QualityController._maybeLowerReceiveResolution()` 从**个别约束**里取 `maxHeight`，再在
+`VIDEO_QUALITY_LEVELS` 上 `findIndex`。原生端只信令 `{lastN}`（没有 `constraints`），`maxHeight` 保持 0，
+`findIndex` 命中最后一档 `{height:0, level:'none'}`，随后读 `Ma[currentLevel+1]` 就是 `undefined`——每个输出
+统计周期抛一次 TypeError，`_processAndEmitReport()` 被跳过（连接统计整拍丢失），CPU 受限的降档也永远不生效。
+补丁在索引前插入 `if(i<0||i+1>=Ma.length)return;`，只挡住越界读，其余路径一行不改。脚本对锚点做唯一性校验，
+找不到就 `exit 1`；`Scripts/check-js-shims.swift` 断言 guard 仍在、并且「空约束不降档 / 2160 降到 1080」的行为
+没变，所以刷新 bundle 后漏打补丁会在自检阶段直接失败，而不是上线后每 10 秒报一次错。
+
 ## 7. lib-jitsi-meet 功能覆盖
 
 facade 暴露 88 个方法（Swift 侧调用 84 个），`MeetingEvent` 建模 71 类事件，其余 31 个 emit 名走
