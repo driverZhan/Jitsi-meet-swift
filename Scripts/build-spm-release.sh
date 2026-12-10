@@ -15,7 +15,7 @@ SPM=spm
 MANIFEST="$SPM/Package.swift"
 ZIP_NAME=LJMeet.xcframework.zip
 ZIP="$DIST/$ZIP_NAME"
-TAG="${SPM_TAG:-1.0.16}"
+TAG="${SPM_TAG:-1.0.17}"
 RELEASE_REPO="${SPM_RELEASE_REPO:-https://github.com/driverZhan/LJMeet}"
 
 [ -d "$DIST/LJMeet.xcframework" ] || { echo "error: run build-xcframework.sh first" >&2; exit 1; }

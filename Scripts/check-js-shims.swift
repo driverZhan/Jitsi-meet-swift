@@ -103,6 +103,8 @@ let assertions: [(String, String)] = [
     ("WebSocket", "typeof WebSocket === 'function'"),
     ("XMLHttpRequest", "typeof XMLHttpRequest === 'function'"),
     ("fetch", "typeof fetch === 'function'"),
+    ("AbortController", "(function () { const controller = new AbortController(); let fired = false; controller.signal.addEventListener('abort', function () { fired = true; }); controller.abort(); return typeof AbortSignal === 'function' && controller.signal.aborted === true && fired === true; })()"),
+    ("fetch aborts the native request", "(function () { const controller = new AbortController(); const before = __nativeCalls.length; const pending = fetch('https://meet.jitsi/xmpp-websocket', { signal: controller.signal }); controller.abort(); pending.catch(function () {}); return __nativeCalls.slice(before).some(function (call) { return call.method === 'http.abort' && call.args.id === 'http-1'; }); })()"),
     ("RTCPeerConnection", "typeof RTCPeerConnection === 'function'"),
     ("RTCRtpTransceiver codec preferences", "typeof RTCRtpTransceiver === 'function' && 'setCodecPreferences' in RTCRtpTransceiver.prototype"),
     ("getUserMedia", "typeof navigator.mediaDevices.getUserMedia === 'function'"),
@@ -158,6 +160,69 @@ for (label, expression) in assertions {
         failures.append(label)
         print("FAIL \(label) -> \(value?.toString() ?? "nil")")
     }
+}
+
+// The WebSocket keep-alive aborts its shard probe when the probe times out. That fetch has to
+// settle (reject with AbortError) or the chain that re-arms the next probe never continues.
+context.evaluateScript("""
+(function () {
+  globalThis.__abortProbe = 'pending';
+  const controller = new AbortController();
+  controller.abort();
+  fetch('https://meet.jitsi/xmpp-websocket', { signal: controller.signal }).then(
+    function () { globalThis.__abortProbe = 'resolved'; },
+    function (error) { globalThis.__abortProbe = error && error.name ? error.name : 'rejected'; }
+  );
+})();
+""")
+RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+let abortProbe = context.evaluateScript("globalThis.__abortProbe")?.toString() ?? "nil"
+if abortProbe == "AbortError" {
+    print("ok   a pre-aborted signal rejects the fetch")
+} else {
+    failures.append("pre-aborted fetch settles as AbortError")
+    print("FAIL pre-aborted fetch settles as AbortError -> \(abortProbe)")
+}
+
+// The host refuses to start when a shim fails to install a global it owns. Keep that table
+// honest: every script in the folder needs an entry, and every listed global must really
+// exist here, otherwise a typo would reject a healthy build at startup.
+let hostSource = jsFolder
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("JSCEngineHost.swift")
+if let hostText = try? String(contentsOf: hostSource, encoding: .utf8) {
+    let tablePattern = try! NSRegularExpression(pattern: "\"(\\d\\d)\": \\[([^\\]]*)\\]")
+    var requiredGlobals: [String: [String]] = [:]
+    for match in tablePattern.matches(in: hostText, range: NSRange(hostText.startIndex..., in: hostText)) {
+        guard let keyRange = Range(match.range(at: 1), in: hostText),
+              let listRange = Range(match.range(at: 2), in: hostText)
+        else { continue }
+        let names = String(hostText[listRange]).split(separator: ",").compactMap { piece -> String? in
+            let text = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard text.count >= 2, text.hasPrefix("\""), text.hasSuffix("\"") else { return nil }
+            return String(text.dropFirst().dropLast())
+        }
+        requiredGlobals[String(hostText[keyRange])] = names
+    }
+    let prefixes = Set(scripts.filter { Int($0.prefix(2)) != nil }.map { String($0.prefix(2)) })
+    let uncovered = prefixes.subtracting(requiredGlobals.keys).sorted()
+    var undefinedGlobals: [String] = []
+    for (prefix, names) in requiredGlobals.sorted(by: { $0.key < $1.key }) {
+        for name in names where context.evaluateScript("typeof \(name)")?.toString() == "undefined" {
+            undefinedGlobals.append("\(prefix).\(name)")
+        }
+    }
+    if uncovered.isEmpty && undefinedGlobals.isEmpty {
+        let total = requiredGlobals.values.reduce(0) { $0 + $1.count }
+        print("ok   host requires \(total) globals across \(requiredGlobals.count) scripts, all installed")
+    } else {
+        failures.append("host required-globals table")
+        print("FAIL host required-globals table — uncovered scripts: \(uncovered), missing globals: \(undefinedGlobals)")
+    }
+} else {
+    failures.append("could not read \(hostSource.path)")
+    print("FAIL could not read \(hostSource.path)")
 }
 
 // Contract check: every method JSMeetingEngine invokes must exist in the facade table,
@@ -742,6 +807,75 @@ if transportRace == expectedRace {
 } else {
     failures.append("auto transport race")
     print("FAIL auto transport race -> \(transportRace)")
+}
+
+// XEP-0198 resume re-emits CONNECTION_ESTABLISHED on the adopted connection. The race is
+// already settled by then; treating that event as a late loser would disconnect the session
+// the instant it came back (the conference then dies with no signaling left to report it).
+context.evaluateScript("""
+globalThis.__resumeRace = 'pending';
+(function () {
+  const L = globalThis.JitsiMeetJS;
+  const original = L.JitsiConnection;
+  const connections = [];
+  const closed = [];
+  function FakeConnection(app, key, options) {
+    this.url = options.serviceUrl;
+    this.jid = 'winner@example.test';
+    this.listeners = {};
+    this.disconnects = 0;
+    this.initJitsiConference = function () {
+      return { on: function () {}, join: function () {}, leave: function () {} };
+    };
+    this.addEventListener = function (event, handler) {
+      (this.listeners[event] || (this.listeners[event] = [])).push(handler);
+    };
+    this.disconnect = function () { this.disconnects += 1; closed.push(this.url); };
+    this.connect = function () {
+      if (this.url.indexOf('/xmpp-websocket') < 0) {
+        return;
+      }
+      const Events = L.events.connection;
+      (this.listeners[Events.CONNECTION_ESTABLISHED] || []).forEach(fn => fn(this.jid));
+    };
+    connections.push(this);
+  }
+  L.JitsiConnection = FakeConnection;
+  const restore = () => { L.JitsiConnection = original; };
+  const fire = function (conn, name) {
+    const Events = L.events.connection;
+    (conn.listeners[Events[name]] || []).forEach(fn => fn(conn.jid));
+  };
+  __sdkSettle('connection.connect', JSON.stringify({
+    serviceUrl: 'wss://example.test/xmpp-websocket',
+    serviceUrls: ['wss://example.test/xmpp-websocket', 'https://example.test/http-bind'],
+    hosts: { domain: 'd', muc: 'm' }
+  }), function (value) {
+    fire(connections[0], 'CONNECTION_ESTABLISHED');
+    globalThis.__resumeRace = JSON.stringify({
+      value,
+      winnerDisconnects: connections[0].disconnects,
+      loserDisconnects: connections[1].disconnects,
+      closed
+    });
+    restore();
+  }, function (message) {
+    globalThis.__resumeRace = 'rejected: ' + message;
+    restore();
+  });
+})();
+""")
+RunLoop.current.run(until: Date().addingTimeInterval(2))
+let resumeRace = context.evaluateScript("__resumeRace")?.toString() ?? "nil"
+let expectedResumeRace = """
+{"value":{"jid":"winner@example.test","serviceUrl":"wss://example.test/xmpp-websocket"},"winnerDisconnects":0,"loserDisconnects":1,"closed":["https://example.test/http-bind"]}
+"""
+.trimmingCharacters(in: .whitespacesAndNewlines)
+if resumeRace == expectedResumeRace {
+    print("ok   a resumed stream is not closed by the transport race")
+} else {
+    failures.append("resume keeps the adopted connection")
+    print("FAIL resume keeps the adopted connection -> \(resumeRace)")
 }
 
 let identitySurface = context.evaluateScript("__identitySurface")?.toString() ?? "nil"

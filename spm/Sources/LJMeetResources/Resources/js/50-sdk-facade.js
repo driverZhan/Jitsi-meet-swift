@@ -1272,6 +1272,13 @@
         attempts.forEach(attempt => {
           const connection = attempt.connection;
           connection.addEventListener(Events.CONNECTION_ESTABLISHED, () => {
+            // The adopted session re-emits CONNECTION_ESTABLISHED after a successful
+            // XEP-0198 resume, long after the race settled. Closing here would tear down the
+            // live connection the moment it came back, leaving the conference with no
+            // signaling to report the media failure that follows.
+            if (state.connection === connection) {
+              return;
+            }
             if (settled || state.connectionGeneration !== generation) {
               close(connection);
               return;

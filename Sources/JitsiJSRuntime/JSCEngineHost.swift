@@ -44,8 +44,10 @@ public final class JSCEngineHost: @unchecked Sendable {
             installBridge(in: context, router: router)
             try loadScripts(in: context)
 
+            // `loadScripts` already rejects a facade that did not install the entry point;
+            // this stays as a last-resort check on the same contract.
             guard let global = context.globalObject, global.property("__sdkInvoke") != nil else {
-                throw JitsiError.jsRuntimeUnavailable("__sdkInvoke missing; shim scripts failed to load: \(lastException ?? "")")
+                throw JitsiError.jsRuntimeUnavailable("__sdkInvoke missing after loading shim scripts")
             }
         }
     }
@@ -195,6 +197,21 @@ public final class JSCEngineHost: @unchecked Sendable {
 
     // MARK: - Script loading
 
+    /// Globals each shim owns, keyed by the filename's two-digit prefix. A script that throws
+    /// halfway through its IIFE leaves the rest of its definitions missing, and the failure
+    /// then surfaces far from the cause — a missing `URL` only shows up as
+    /// `Can't find variable: URL` inside the XEP-0198 resume timer minutes into a call.
+    /// Checking the contract after each script keeps that failure at startup, with a name.
+    private static let requiredGlobals: [String: [String]] = [
+        "00": ["__JitsiNative", "__nativeEmit", "__nativeResolve", "__nativeReject", "__sdkSettle"],
+        "10": ["document", "Event", "EventTarget", "Node", "DOMParser", "XMLSerializer"],
+        "20": ["WebSocket", "XMLHttpRequest", "fetch", "AbortController", "AbortSignal"],
+        "30": ["RTCPeerConnection", "MediaStream", "MediaStreamTrack", "RTCRtpTransceiver", "RTCDataChannel"],
+        "40": ["self", "window", "navigator", "Blob", "URL"],
+        "50": ["__sdkInvoke"],
+        "99": ["JitsiMeetJS"]
+    ]
+
     /// Loads every shim script in the bundle's `js` folder in filename order. The
     /// numbering in the names is the dependency order (native -> dom -> network ->
     /// webrtc -> globals -> facade -> generated lib-jitsi-meet bundle).
@@ -218,12 +235,38 @@ public final class JSCEngineHost: @unchecked Sendable {
             guard let source = try? String(contentsOf: url, encoding: .utf8) else {
                 throw JitsiError.jsRuntimeUnavailable("could not read \(name)")
             }
+            // The handler only keeps the latest message, so clear it per script: otherwise an
+            // exception is attributed to whichever script runs next.
+            lastException = nil
             context.evaluateScript(source, withSourceURL: URL(fileURLWithPath: url.path))
-            if let lastException, scripts.contains(name), name.hasPrefix("50") {
-                // Only the facade is fatal-if-broken; earlier scripts may legitimately
-                // leave `window.Olm` etc. unset.
-                NSLog("[jitsi-js] evaluated \(name) with pending exception: \(lastException)")
+            if let exception = lastException {
+                // Not fatal on its own: a shim may legitimately leave optional globals
+                // (`window.Olm`) unset. The contract check below decides what is required.
+                NSLog("[jitsi-js] \(name) raised: \(exception)")
+                lastException = nil
             }
+
+            let required = Self.requiredGlobals[String(name.prefix(2))] ?? []
+            guard !required.isEmpty else { continue }
+            guard let global = context.globalObject else {
+                throw JitsiError.jsRuntimeUnavailable(
+                    "JSContext lost its global object while loading \(name)")
+            }
+            let missing = required.filter { key in
+                guard let value = global.property(key) else { return true }
+                return value.isUndefined || value.isNull
+            }
+            guard missing.isEmpty else {
+                throw JitsiError.jsRuntimeUnavailable(
+                    "\(name) did not install \(missing.joined(separator: ", "))")
+            }
+        }
+
+        // A missing facade file would otherwise leave the engine "started" with no entry point.
+        guard let global = context.globalObject,
+              let invoke = global.property("__sdkInvoke"), !invoke.isUndefined else {
+            throw JitsiError.jsRuntimeUnavailable(
+                "__sdkInvoke missing; 50-sdk-facade.js is absent or failed to load")
         }
     }
 }

@@ -670,7 +670,7 @@ xcodebuild test -scheme JitsiMeetSDK-Package -destination 'platform=iOS Simulato
 
 `Frameworks/WebRTC.xcframework` 是随包提交的二进制依赖，缺失时 manifest 解析直接失败（见第 8 节）。
 
-`check-js-shims.swift` 做这几件事：加载全部 shim 并跑 59 条行为断言（DOM/XML、Strophe 的 `:scope`
+`check-js-shims.swift` 做这几件事：加载全部 shim 并跑 61 条行为断言（DOM/XML、Strophe 的 `:scope`
 查询、XML 大小写保留、WebSocket、XHR、fetch、RTCPeerConnection、getUserMedia、`new MediaStream(tracks)`、
 navigator 身份、localStorage、crypto、setTimeout→native、Blob/`new URL(...)`、polls/举手/token 刷新方法表、
 身份 presence 能否在 join 前写入 room 的 presence map），
@@ -1633,7 +1633,7 @@ DemoObjC 控制条上的 Record 按钮走的就是后者；`JITSI_DEMO_RECORD_SE
   固定字符串 trace（`idevicesyslog` / `devicectl --console` 都能读，`Logger` 走统一日志，
   真机采集需要 root）。
 
-验证口径：`swift Scripts/check-js-shims.swift` 现在 7 个脚本、59 条行为断言；改动门面或
+验证口径：`swift Scripts/check-js-shims.swift` 现在 7 个脚本、61 条行为断言；改动门面或
 shim 后先跑它，再跑 `./Scripts/build-xcframework.sh`。
 
 ### 12.6 屏幕录制（WYSIWYG）

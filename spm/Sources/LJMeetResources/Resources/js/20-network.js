@@ -179,13 +179,73 @@
 
   global.XMLHttpRequest = XMLHttpRequest;
 
+  // JavaScriptCore ships neither AbortController nor AbortSignal. lib-jitsi-meet's WebSocket
+  // keep-alive builds one synchronously before its shard probe, so without these the timer
+  // callback throws and the `.finally` that re-arms the loop never runs: the probe (and the
+  // shard check with it) stops after the first tick.
+  class AbortSignal extends global.EventTarget {
+    constructor() {
+      super();
+      this.aborted = false;
+      this.reason = undefined;
+      this.onabort = null;
+    }
+
+    __abort(reason) {
+      if (this.aborted) {
+        return;
+      }
+      this.aborted = true;
+      this.reason = reason;
+      this.dispatchEvent(new global.Event('abort'));
+    }
+  }
+
+  class AbortController {
+    constructor() {
+      this.signal = new AbortSignal();
+    }
+
+    abort(reason) {
+      this.signal.__abort(reason);
+    }
+  }
+
+  global.AbortSignal = AbortSignal;
+  global.AbortController = AbortController;
+
+  function abortError(url, reason) {
+    const error = new Error(reason === undefined
+      ? 'The operation was aborted: ' + url
+      : String(reason));
+    error.name = 'AbortError';
+    return error;
+  }
+
   global.fetch = function (url, options) {
     return new Promise((resolve, reject) => {
+      const signal = options && options.signal;
+      if (signal && signal.aborted) {
+        reject(abortError(url, signal.reason));
+        return;
+      }
       const request = new XMLHttpRequest();
+      let settled = false;
+      let onAbort = null;
+      const finish = (callback, value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (onAbort && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        callback(value);
+      };
       request.open((options && options.method) || 'GET', String(url));
       const headers = (options && options.headers) || {};
       Object.keys(headers).forEach(name => request.setRequestHeader(name, headers[name]));
-      request.onload = () => resolve({
+      request.onload = () => finish(resolve, {
         ok: request.status >= 200 && request.status < 300,
         status: request.status,
         statusText: request.statusText,
@@ -193,7 +253,14 @@
         text: () => Promise.resolve(request.responseText),
         json: () => Promise.resolve(safeJSON(request.responseText))
       });
-      request.onerror = () => reject(new TypeError('Fetch failed for ' + url));
+      request.onerror = () => finish(reject, new TypeError('Fetch failed for ' + url));
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => {
+          request.abort();
+          finish(reject, abortError(url, signal.reason));
+        };
+        signal.addEventListener('abort', onAbort);
+      }
       request.send(options && options.body);
     });
   };

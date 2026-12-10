@@ -17,7 +17,7 @@
 static NSString *const kDefaultServiceURL = @"wss://tmeeting.maesgroup.com:8443/xmpp-websocket";
 static NSString *const kDefaultDomain = @"meet.jitsi";
 static NSString *const kDefaultMuc = @"muc.meet.jitsi";
-static NSString *const kDefaultRoom = @"2115362625856700417";
+static NSString *const kDefaultRoom = @"2128070663868743682";
 static NSString *const kDefaultDisplayName = @"ObjC Guest";
 
 static NSUInteger const kMaxLogLines = 200;
@@ -2035,13 +2035,13 @@ static UIImage *SymbolImage(NSString *name) {
     [self appendLog:[NSString stringWithFormat:@"canvas joined: %@",
                      displayName.length > 0 ? displayName : participantID]];
     
-    [[JitsiSDK shared] observeParticipantStats:participantID callback:^(NSDictionary<NSString *,id> * _Nullable stats, NSError * _Nullable error) {
-        NSLog(@"[stats] remote %@", stats);
-    }];
-    
-    [[JitsiSDK shared] observeLocalStats:^(NSDictionary<NSString *,id> * _Nullable stats) {
-        NSLog(@"[stats] local %@", stats);
-    }];
+//    [[JitsiSDK shared] observeParticipantStats:participantID callback:^(NSDictionary<NSString *,id> * _Nullable stats, NSError * _Nullable error) {
+//        NSLog(@"[stats] remote %@", stats);
+//    }];
+//    
+//    [[JitsiSDK shared] observeLocalStats:^(NSDictionary<NSString *,id> * _Nullable stats) {
+//        NSLog(@"[stats] local %@", stats);
+//    }];
 }
 
 - (void)jitsiDidLeaveRemoteParticipant:(NSString *)participantID {
